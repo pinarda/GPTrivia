@@ -4992,6 +4992,17 @@ def _normalize_profile_selected_joker_titles(raw_selection):
     return []
 
 
+def _normalize_profile_median_round_titles(raw_selection):
+    if isinstance(raw_selection, list):
+        return list(dict.fromkeys(
+            title for title in raw_selection
+            if isinstance(title, str) and title.strip()
+        ))
+    if isinstance(raw_selection, str) and raw_selection.strip():
+        return [raw_selection.strip()]
+    return []
+
+
 def _get_profile_joker_weight(selected_titles):
     return 0.5 if len(selected_titles) > 1 else 1.0
 
@@ -5076,6 +5087,15 @@ def _build_profile_night_player_totals(night_rounds, presentation):
         for player_key, round_title in (selected_rounds_raw or {}).items()
         if player_field_for_name(player_key) and _normalize_profile_selected_joker_titles(round_title)
     }
+    median_assignments_raw = _parse_profile_presentation_json(
+        getattr(presentation, 'median_score_assignments', None) if presentation else None,
+        {},
+    )
+    median_assignments = {
+        player_field_for_name(player_key): set(_normalize_profile_median_round_titles(round_titles))
+        for player_key, round_titles in (median_assignments_raw or {}).items()
+        if player_field_for_name(player_key)
+    }
 
     median_scores_by_title = {}
     for round_obj in night_rounds:
@@ -5084,7 +5104,11 @@ def _build_profile_night_player_totals(night_rounds, presentation):
         score_values = [
             score
             for candidate_field, score in score_map.items()
-            if candidate_field not in creator_fields and isinstance(score, (int, float))
+            if (
+                candidate_field not in creator_fields
+                and round_obj.title not in median_assignments.get(candidate_field, set())
+                and isinstance(score, (int, float))
+            )
         ]
         if not score_values:
             median_scores_by_title[round_obj.title] = None
@@ -5124,17 +5148,22 @@ def _build_profile_night_player_totals(night_rounds, presentation):
                 getattr(round_obj, 'secondary_creator', ''),
             )
             median_value = median_scores_by_title.get(round_obj.title)
+            uses_median = (
+                not is_creator
+                and round_obj.title in median_assignments.get(player_field, set())
+            )
+            effective_score = median_value if uses_median else player_score
 
             if not is_creator and round_obj.max_score not in (None, 0):
                 percentage_possible_total += round_obj.max_score
 
-            if isinstance(player_score, (int, float)):
-                round_total += player_score
+            if isinstance(effective_score, (int, float)):
+                round_total += effective_score
                 has_any_value = True
                 if not is_creator:
-                    percentage_score_total += player_score
+                    percentage_score_total += effective_score
                 if round_obj.title in selected_round_title_set and not is_creator:
-                    joker_bonus += player_score * joker_weight
+                    joker_bonus += effective_score * joker_weight
             elif is_creator:
                 has_any_value = True
             else:
@@ -8084,7 +8113,7 @@ SCORESHEET_ROUND_FIELDS = {
     *FIXED_SCORE_FIELDS,
 }
 SCORESHEET_PRESENTATION_FIELDS = {
-    'round_names', 'creator_list', 'joker_round_indices', 'player_list', 'host',
+    'round_names', 'creator_list', 'joker_round_indices', 'median_score_assignments', 'player_list', 'host',
     'scorekeeper', 'tiebreak_winner', 'crowned_winner', 'notes', 'style_points',
 }
 
@@ -8412,6 +8441,12 @@ def save_scores(request):
         return _save_scores_patch(data)
     rounds = data.get('rounds', [])
     joker_round_indices = data.get('joker_round_indices', {})
+    median_score_assignments = data.get('median_score_assignments')
+    if isinstance(median_score_assignments, str):
+        try:
+            median_score_assignments = json.loads(median_score_assignments.replace("'", '"'))
+        except (TypeError, ValueError):
+            median_score_assignments = None
     presentation_id = data.get('presentation_id', None)
     round_names = data.get('round_names', [])
     creator_list = data.get('round_creators', [])
@@ -8538,6 +8573,8 @@ def save_scores(request):
         if presentation is None:
             return JsonResponse({"message": "Presentation not found."}, status=400)
         presentation.joker_round_indices = joker_round_indices
+        if median_score_assignments is not None:
+            presentation.median_score_assignments = median_score_assignments
         print(f"joker_round_indices: {joker_round_indices}")
         print(f"type of joker_round_indices: {type(joker_round_indices)}")
         presentation.creator_list = creator_list
@@ -8558,6 +8595,8 @@ def save_scores(request):
                 name=datetime.datetime.strptime(date_str, '%Y-%m-%d').date().strftime("%m.%d.%Y")
             )
             presentation.joker_round_indices = joker_round_indices
+            if median_score_assignments is not None:
+                presentation.median_score_assignments = median_score_assignments
             presentation.creator_list = creator_list
             presentation.player_list = all_player_list
             presentation.round_names = round_names

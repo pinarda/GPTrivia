@@ -90,6 +90,7 @@ class ScoresheetSyncTests(TestCase):
                 "host": "Jenny",
                 "notes": "Updated presentation notes",
                 "crowned_winner": "Megan",
+                "median_score_assignments": {"alex": ["Round 1"]},
             },
         }
 
@@ -120,6 +121,10 @@ class ScoresheetSyncTests(TestCase):
             self.assertEqual(self.presentation.notes, "Updated presentation notes")
             self.assertEqual(self.presentation.scorekeeper, "Megan")
             self.assertEqual(self.presentation.crowned_winner, "Megan")
+            self.assertEqual(
+                self.presentation.median_score_assignments,
+                {"alex": ["Round 1"]},
+            )
             self.assertEqual(self.presentation.round_names, ["Round 1"])
 
             callbacks[0]()

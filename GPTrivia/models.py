@@ -177,6 +177,7 @@ class MergedPresentation(models.Model):
     creator_list = jsonfield.JSONField(default=list)
     source_round_ids = jsonfield.JSONField(default=list, blank=True)
     joker_round_indices = jsonfield.JSONField(null=True, blank=True)
+    median_score_assignments = jsonfield.JSONField(default=dict, blank=True)
     player_list = jsonfield.JSONField(null=True, blank=True)
     host = models.CharField(max_length=100, default='Alex')
     scorekeeper = models.CharField(max_length=100, default='Alex')

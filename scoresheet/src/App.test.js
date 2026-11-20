@@ -3,6 +3,7 @@ import {
   applyPatchToPresentationSnapshot,
   applyPatchToRoundSnapshot,
   buildScoresheetPatch,
+  normalizeMedianScoreAssignments,
   normalizeSelectedRounds,
   shouldIgnoreScoresheetMessage,
 } from './sync';
@@ -17,6 +18,7 @@ import {
 import { DEFAULT_VISIBLE_PLAYERS } from './defaultPlayers';
 import {
   resolveJokerRoundIndices,
+  resolveMedianScoreAssignments,
   resolvePresentationPlayers,
   resolveScoresheetDate,
 } from './presentationData';
@@ -57,6 +59,7 @@ import {
   getDisplayedFinalTotal,
   getDisplayedJokerBonus,
   getDisplayedRoundScore,
+  getRoundScoreForDisplay,
   getSortableFinalTotal,
 } from './scoreTotals';
 
@@ -96,6 +99,7 @@ describe('scoresheet sync helpers', () => {
         score_megan: { 'Round 1': 7 },
       },
       selectedRounds: { score_alex: 'Round 1' },
+      medianScoreAssignments: {},
       players: ['score_alex', 'score_megan'],
       host: 'Jenny',
       scorekeeper: 'Megan',
@@ -138,6 +142,7 @@ describe('scoresheet sync helpers', () => {
         round_names: ['Round 1'],
         creator_list: ['Alex'],
         joker_round_indices: {},
+        median_score_assignments: {},
         player_list: { score_alex: 'score_alex', score_megan: 'score_megan' },
         host: 'Alex',
         scorekeeper: 'Megan',
@@ -233,6 +238,19 @@ describe('scoresheet sync helpers', () => {
     ).toEqual({
       alex: ['Round 1', 'Round 2'],
       megan: 'Round 3',
+    });
+  });
+
+  test('median assignments use player storage keys and preserve multiple rounds', () => {
+    expect(normalizeMedianScoreAssignments({
+      score_alex: ['Round 1', 'Round 2'],
+      score_megan: 'Round 3',
+    })).toEqual({
+      alex: ['Round 1', 'Round 2'],
+      megan: ['Round 3'],
+    });
+    expect(resolveMedianScoreAssignments('{"alex": ["Round 1"]}')).toEqual({
+      alex: ['Round 1'],
     });
   });
 
@@ -852,6 +870,46 @@ describe('scoresheet total helpers', () => {
     expect(getDisplayedJokerBonus(rounds, scores, 'score_alex', ['Round 1', 'Round 2'], [null, null])).toBe(7);
     expect(getDisplayedFinalTotal(rounds, scores, 'score_alex', ['Round 1', 'Round 2'], [null, null])).toBe(21);
     expect(getSortableFinalTotal(rounds, scores, 'score_alex', ['Round 1', 'Round 2'], [null, null])).toBe(21);
+  });
+
+  test('median assignments replace the visible score, total, and joker bonus', () => {
+    const rounds = [
+      { title: 'Round 1', creator: 'Megan', score_alex: 2 },
+      { title: 'Round 2', creator: 'Jenny', score_alex: 6 },
+    ];
+    const scores = {
+      score_alex: {
+        'Round 1': 2,
+        'Round 2': 6,
+      },
+    };
+    const medianScores = [8, 5];
+    const medianAssignments = { score_alex: ['Round 1'] };
+
+    expect(getRoundScoreForDisplay(
+      rounds,
+      scores,
+      'score_alex',
+      rounds[0],
+      medianScores,
+      medianAssignments,
+    )).toBe(8);
+    expect(getDisplayedJokerBonus(
+      rounds,
+      scores,
+      'score_alex',
+      'Round 1',
+      medianScores,
+      medianAssignments,
+    )).toBe(8);
+    expect(getDisplayedFinalTotal(
+      rounds,
+      scores,
+      'score_alex',
+      'Round 1',
+      medianScores,
+      medianAssignments,
+    )).toBe(22);
   });
 
   test('score cell joker menu requires Alt to expose the second joker action', () => {

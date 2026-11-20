@@ -41,6 +41,10 @@ export function resolveJokerRoundIndices(jokerRoundIndices) {
   return parsePresentationJson(jokerRoundIndices, {});
 }
 
+export function resolveMedianScoreAssignments(medianScoreAssignments) {
+  return parsePresentationJson(medianScoreAssignments, {});
+}
+
 export function resolveScoresheetDate(selectedDate, requestedDate, availableDates) {
   const normalizedDates = Array.isArray(availableDates) ? availableDates.filter(Boolean) : [];
   const isValidDateString = (value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value || ''));

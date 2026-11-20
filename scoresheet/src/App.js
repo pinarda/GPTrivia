@@ -47,8 +47,9 @@ import {
   getDisplayedCreatorBonus,
   getDisplayedFinalTotal,
   getDisplayedJokerBonus,
-  getDisplayedRoundScore,
   getHighestScoringRoundTitles,
+  getRoundScoreForDisplay,
+  isMedianScoreAssigned,
 } from './scoreTotals';
 import { getScoreCellJokerAction } from './scoreCellMenu';
 import {
@@ -62,6 +63,7 @@ import {
 import { DEFAULT_VISIBLE_PLAYERS } from './defaultPlayers';
 import {
   resolveJokerRoundIndices,
+  resolveMedianScoreAssignments,
   resolvePresentationPlayers,
   resolveScoresheetDate,
 } from './presentationData';
@@ -1319,6 +1321,7 @@ const PlayerTable = () => {
     const [secondaryRoundCreators, setSecondaryRoundCreators] = useState({});
     const [scores, setScores] = useState({});
     const [medianScores, setMedianScores] = useState([]);
+    const [medianScoreAssignments, setMedianScoreAssignments] = useState({});
     const [isSortAscending, setIsSortAscending] = useState(false);
     const [dates, setDates] = useState([]);
     const sortedDates = useMemo(() => {
@@ -1593,10 +1596,11 @@ const PlayerTable = () => {
         scores,
         selectedRounds,
         medianScores,
+        medianScoreAssignments,
         tiebreakWinner,
         isSortAscending,
       })),
-      [players, rounds, scores, selectedRounds, medianScores, tiebreakWinner, isSortAscending],
+      [players, rounds, scores, selectedRounds, medianScores, medianScoreAssignments, tiebreakWinner, isSortAscending],
     );
 
     const crownedPlayer = useMemo(() => {
@@ -1904,6 +1908,9 @@ const PlayerTable = () => {
 
             if(selectedPresentation) {
                 const jokerRoundIndices = resolveJokerRoundIndices(selectedPresentation.joker_round_indices);
+                const storedMedianAssignments = resolveMedianScoreAssignments(
+                  selectedPresentation.median_score_assignments,
+                );
                 // const jokerRoundIndices = selectedPresentation.joker_round_indices;
                 const ID = selectedPresentation.presentation_id;
 
@@ -1936,6 +1943,16 @@ const PlayerTable = () => {
                 }, {});
 
                 setSelectedRounds(initialSelectedRoundsWithPrefix);
+                setMedianScoreAssignments(resolvedPlayers.reduce((acc, playerField) => {
+                    const playerKey = getPlayerStorageKey(playerField);
+                    const assignedRounds = playerKey ? storedMedianAssignments[playerKey] : null;
+                    if (assignedRounds) {
+                        acc[playerField] = Array.isArray(assignedRounds)
+                          ? [...new Set(assignedRounds.filter(Boolean))]
+                          : [assignedRounds];
+                    }
+                    return acc;
+                }, {}));
             } else {
                 console.log("No presentation found for date: ", selectedDate);
                 setHost(defaultHost);
@@ -1946,6 +1963,7 @@ const PlayerTable = () => {
                 setNotes('');
                 setStylePoints({});
                 setSelectedRounds(resolvedPlayers.reduce((acc, curr) => ({...acc, [curr]: "Select"}), {}));
+                setMedianScoreAssignments({});
                 setPresID(0);
             }
         })
@@ -1971,8 +1989,17 @@ const PlayerTable = () => {
                 .map(creatorName => getScoreFieldForName(creatorName))
                 .filter(scoreField => players.includes(scoreField))
             );
+            const medianAssignedFields = new Set(
+              players.filter(playerField => (
+                isMedianScoreAssigned(medianScoreAssignments, playerField, round.title)
+              )),
+            );
             const scores = Object.entries(getMergedRoundScoreMap(round))
-              .filter(([scoreKey, scoreValue]) => !creatorFields.has(scoreKey) && typeof scoreValue === 'number')
+              .filter(([scoreKey, scoreValue]) => (
+                !creatorFields.has(scoreKey) &&
+                !medianAssignedFields.has(scoreKey) &&
+                typeof scoreValue === 'number'
+              ))
               .map(([, scoreValue]) => scoreValue);
 
             if (!scores.length) {
@@ -1992,7 +2019,7 @@ const PlayerTable = () => {
         });
         setMedianScores(medianScores);
       }
-    }, [getRoundCreatorDisplayNames, players, rounds]);
+    }, [getRoundCreatorDisplayNames, medianScoreAssignments, players, rounds]);
 
     useEffect(() => {
         console.log('sortedDates:', sortedDates);
@@ -2027,6 +2054,7 @@ const PlayerTable = () => {
       latestStateRef.current = {
         rounds,
         selectedRounds,
+        medianScoreAssignments,
         roundCreators,
         secondaryRoundCreators,
         scores,
@@ -2051,6 +2079,7 @@ const PlayerTable = () => {
       host,
       isReplay,
       maxScores,
+      medianScoreAssignments,
       notes,
       players,
       presID,
@@ -2384,6 +2413,11 @@ const PlayerTable = () => {
         delete nextSelectedRounds[playerToRemove];
         return nextSelectedRounds;
       });
+      setMedianScoreAssignments(prevAssignments => {
+        const nextAssignments = { ...prevAssignments };
+        delete nextAssignments[playerToRemove];
+        return nextAssignments;
+      });
       setStylePoints(prevStylePoints => setStylePointValue(prevStylePoints, displayName, ''));
       markDirty();
     };
@@ -2542,6 +2576,16 @@ const PlayerTable = () => {
               return newSelectedRounds;
           });
 
+          setMedianScoreAssignments((prevAssignments) => {
+              const nextAssignments = {};
+              Object.entries(prevAssignments).forEach(([playerField, assignedRounds]) => {
+                  nextAssignments[playerField] = (assignedRounds || []).map(title => (
+                    title === oldTitle ? newTitle : title
+                  ));
+              });
+              return nextAssignments;
+          });
+
       markDirty();
     };
 
@@ -2572,7 +2616,13 @@ const PlayerTable = () => {
           easingPower: 1.75,
           fastDurationMs: 500,
           slowdownCycles: 3,
-          holdLongerForTitles: getHighestScoringRoundTitles(rounds, scores, player),
+          holdLongerForTitles: getHighestScoringRoundTitles(
+            rounds,
+            scores,
+            player,
+            medianScores,
+            medianScoreAssignments,
+          ),
           latePhaseThresholdMs: 3000,
           latePhaseHoldMultiplier: 1.1,
         },
@@ -2618,7 +2668,15 @@ const PlayerTable = () => {
       }, elapsedDelay + finalHoldBeforeFlashMs + (finalFlashStepMs * finalFlashStates.length)));
 
       jokerRouletteTimeoutsRef.current[player] = timeoutIds;
-    }, [buildStoredJokerSelection, clearJokerRouletteForPlayer, markDirty, rounds, scores]);
+    }, [
+      buildStoredJokerSelection,
+      clearJokerRouletteForPlayer,
+      markDirty,
+      medianScoreAssignments,
+      medianScores,
+      rounds,
+      scores,
+    ]);
 
     const handleJokerSelectionChange = useCallback((player, nextValue, options = {}) => {
       if (!options.skipConfirm && !confirmPastChange()) return;
@@ -3119,6 +3177,43 @@ const PlayerTable = () => {
       closeScoreCellMenu();
     }, [closeScoreCellMenu, scoreCellMenu.playerDisplayName, scoreCellMenu.roundTitle]);
 
+    const handleToggleCellMedian = () => {
+      if (!scoreCellMenu.playerField || !scoreCellMenu.roundTitle) {
+        return;
+      }
+      if (!confirmPastChange()) {
+        return;
+      }
+      const selectedRound = rounds.find(round => round.title === scoreCellMenu.roundTitle);
+      if (roundIncludesCreator(
+        scoreCellMenu.roundTitle,
+        scoreCellMenu.playerDisplayName,
+        selectedRound,
+      )) {
+        return;
+      }
+
+      setMedianScoreAssignments(prevAssignments => {
+        const playerAssignments = Array.isArray(prevAssignments[scoreCellMenu.playerField])
+          ? prevAssignments[scoreCellMenu.playerField]
+          : [];
+        const currentlyAssigned = playerAssignments.includes(scoreCellMenu.roundTitle);
+        const nextPlayerAssignments = currentlyAssigned
+          ? playerAssignments.filter(title => title !== scoreCellMenu.roundTitle)
+          : [...playerAssignments, scoreCellMenu.roundTitle];
+        const nextAssignments = { ...prevAssignments };
+
+        if (nextPlayerAssignments.length) {
+          nextAssignments[scoreCellMenu.playerField] = nextPlayerAssignments;
+        } else {
+          delete nextAssignments[scoreCellMenu.playerField];
+        }
+        return nextAssignments;
+      });
+      closeScoreCellMenu();
+      markDirty();
+    };
+
     const scoreCellMenuJokerRounds = scoreCellMenu.playerField
       ? getSelectedJokerRoundsForPlayer(scoreCellMenu.playerField)
       : [];
@@ -3128,6 +3223,16 @@ const PlayerTable = () => {
       scoreCellMenu.secondaryJokerMode,
     );
     const scoreCellJokerMenuLabel = scoreCellJokerMenuAction.label;
+    const scoreCellUsesMedian = isMedianScoreAssigned(
+      medianScoreAssignments,
+      scoreCellMenu.playerField,
+      scoreCellMenu.roundTitle,
+    );
+    const scoreCellMedianIsDisabled = roundIncludesCreator(
+      scoreCellMenu.roundTitle,
+      scoreCellMenu.playerDisplayName,
+      rounds.find(round => round.title === scoreCellMenu.roundTitle),
+    );
 
     const saveData = useCallback(() => {
         if (saveInFlightRef.current) {
@@ -3368,6 +3473,19 @@ const PlayerTable = () => {
                 nextSelectedRounds[playerField] = buildStoredJokerSelection(filteredSelection);
               });
               return nextSelectedRounds;
+            });
+            setMedianScoreAssignments(prevAssignments => {
+              const nextAssignments = {};
+              const deletedRound = rounds.find(round => round.id === roundId);
+              Object.entries(prevAssignments).forEach(([playerField, assignedRounds]) => {
+                const remainingAssignments = (assignedRounds || []).filter(title => (
+                  title !== deletedRound?.title
+                ));
+                if (remainingAssignments.length) {
+                  nextAssignments[playerField] = remainingAssignments;
+                }
+              });
+              return nextAssignments;
             });
             const nextRoundSnapshot = { ...serverRoundSnapshotRef.current };
             delete nextRoundSnapshot[roundId];
@@ -4009,6 +4127,10 @@ const PlayerTable = () => {
                         const isDoubleJoker = jokerRoundsForPlayer.length > 1;
                         const isJokerCell = !isJokerRouletteSpinning && jokerRoundsForPlayer.includes(round.title);
                         const isCreatorCell = roundIncludesCreator(round.title, playerDisplayName, round);
+                        const isMedianCell = (
+                          !isCreatorCell &&
+                          isMedianScoreAssigned(medianScoreAssignments, player, round.title)
+                        );
                         const scoreCellClassName = [
                           index + 2 === selectedColumnIndex ? 'selected-column' : '',
                           (isJokerCell || isCreatorCell) ? 'star-ricochet' : '',
@@ -4019,17 +4141,20 @@ const PlayerTable = () => {
                            sx={{color:textColor}}
                            className={scoreCellClassName}
                           key={index}
-                          contentEditable
+                          contentEditable={!isMedianCell}
+                          suppressContentEditableWarning
                           style={{
                               backgroundColor:
                                   activeJokerRouletteTitle === round.title
                                       ? '#f3bc34'
+                                      : isMedianCell
+                                      ? '#b9c0c7'
                                       : isJokerCell
                                       ? (isDoubleJoker ? 'rgba(30, 118, 98, 0.6)' : '#1e7662')
                                       : isCreatorCell
                                           ? '#810e19'
                                           : 'var(--scoresheet-surface, #333)',
-                              color: 'var(--scoresheet-text, #fff)',
+                              color: isMedianCell ? '#20252a' : 'var(--scoresheet-text, #fff)',
                               fontFamily: 'Monaco',
                                 fontSize: "1rem",
                           }}
@@ -4038,16 +4163,32 @@ const PlayerTable = () => {
                           onTouchEnd={clearScoreCellLongPress}
                           onTouchMove={clearScoreCellLongPress}
                           onTouchCancel={clearScoreCellLongPress}
-                          onBlur={(event) => handleScoreChange(event, player, round.title, round)}
+                          onBlur={isMedianCell
+                            ? undefined
+                            : (event) => handleScoreChange(event, player, round.title, round)}
                       >
-                          {getDisplayedRoundScore(scores, player, round)}
+                          {getRoundScoreForDisplay(
+                            rounds,
+                            scores,
+                            player,
+                            round,
+                            medianScores,
+                            medianScoreAssignments,
+                          )}
                       </StyledTableCell>
                         );
                       })()
                   ))}
                   <StyledTableCell>
                   <div className={"textCell"}>
-                    {getDisplayedJokerBonus(rounds, scores, player, selectedRounds[player], medianScores)}
+                    {getDisplayedJokerBonus(
+                      rounds,
+                      scores,
+                      player,
+                      selectedRounds[player],
+                      medianScores,
+                      medianScoreAssignments,
+                    )}
                   </div>
                 </StyledTableCell>
                   <StyledTableCell><div className={"textCell"}>
@@ -4056,7 +4197,14 @@ const PlayerTable = () => {
 
                   <StyledTableCell>
                       <div className={"textCell"}>
-                        {getDisplayedFinalTotal(rounds, scores, player, selectedRounds[player], medianScores)}
+                        {getDisplayedFinalTotal(
+                          rounds,
+                          scores,
+                          player,
+                          selectedRounds[player],
+                          medianScores,
+                          medianScoreAssignments,
+                        )}
                       </div>
                     </StyledTableCell>
                       <StyledTableCell>
@@ -4171,6 +4319,11 @@ const PlayerTable = () => {
             : 'Cell actions'}
         </MenuItem>
         <MenuItem onClick={handleSetCellAsJoker}>{scoreCellJokerMenuLabel}</MenuItem>
+        {scoreCellMenu.secondaryJokerMode && (
+          <MenuItem onClick={handleToggleCellMedian} disabled={scoreCellMedianIsDisabled}>
+            {scoreCellUsesMedian ? 'Use Entered Score' : 'Use Median'}
+          </MenuItem>
+        )}
         <MenuItem onClick={handleSetCellAsCreator}>Set as Creator</MenuItem>
       </Menu>
       <Dialog

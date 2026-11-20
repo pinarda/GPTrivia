@@ -30,6 +30,7 @@ const EMPTY_PRESENTATION_STATE = {
   round_names: [],
   creator_list: [],
   joker_round_indices: {},
+  median_score_assignments: {},
   player_list: {},
   host: '',
   scorekeeper: '',
@@ -124,6 +125,24 @@ export function normalizeSelectedRounds(selectedRounds) {
   return normalized;
 }
 
+export function normalizeMedianScoreAssignments(medianScoreAssignments) {
+  const normalized = {};
+
+  Object.entries(medianScoreAssignments || {}).forEach(([player, roundSelection]) => {
+    const roundTitles = Array.isArray(roundSelection)
+      ? [...new Set(roundSelection.filter(Boolean))]
+      : (roundSelection ? [roundSelection] : []);
+    const playerField = getPlayerFieldForName(player);
+    const playerKey = getPlayerStorageKey(playerField);
+
+    if (playerKey && roundTitles.length) {
+      normalized[playerKey] = roundTitles;
+    }
+  });
+
+  return normalized;
+}
+
 export function normalizePlayerList(players) {
   const normalized = {};
 
@@ -185,6 +204,7 @@ export function buildPresentationState(state) {
     round_names: (state.rounds || []).map(round => round.title || ''),
     creator_list: (state.rounds || []).map(round => state.roundCreators?.[round.title] ?? round.creator ?? ''),
     joker_round_indices: normalizeSelectedRounds(state.selectedRounds),
+    median_score_assignments: normalizeMedianScoreAssignments(state.medianScoreAssignments),
     player_list: normalizePlayerList(state.players),
     host: state.host || '',
     scorekeeper: state.scorekeeper || '',
@@ -218,6 +238,9 @@ export function makePresentationSnapshot(selectedPresentation) {
     round_names: Array.isArray(selectedPresentation.round_names) ? selectedPresentation.round_names : [],
     creator_list: Array.isArray(selectedPresentation.creator_list) ? selectedPresentation.creator_list : [],
     joker_round_indices: parseMaybeJson(selectedPresentation.joker_round_indices, {}),
+    median_score_assignments: normalizeMedianScoreAssignments(
+      parseMaybeJson(selectedPresentation.median_score_assignments, {}),
+    ),
     player_list: parseMaybeJson(selectedPresentation.player_list, {}),
     host: selectedPresentation.host || '',
     scorekeeper: selectedPresentation.scorekeeper || '',
