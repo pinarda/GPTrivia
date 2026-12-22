@@ -9,7 +9,8 @@ from django.test import TestCase
 from django.urls import reverse
 
 from GPTrivia.models import AnswerSheetEntry, GPTriviaRound, MergedPresentation
-from GPTrivia.player_scores import get_round_score_map
+from GPTrivia.player_scores import get_round_score_map, round_selection_ids
+from GPTrivia.views import _build_profile_night_final_totals
 
 
 class ScoresheetSyncTests(TestCase):
@@ -63,6 +64,42 @@ class ScoresheetSyncTests(TestCase):
             "/static/jquery-tabledit-1.2.3/jquery.tabledit.min.js",
         )
         self.assertTrue((build_directory / javascript_bundle).is_file())
+
+    def test_same_title_rounds_save_and_reload_independently(self):
+        second = GPTriviaRound.objects.create(
+            title=self.round.title, date=self.round.date, round_number=2,
+            creator="Alex", score_megan=2, score_zach=9, max_score=10,
+        )
+        selections = {
+            "round_names": [self.round.title, self.round.title],
+            "creator_list": ["Alex", "Jenny"],
+            "joker_round_indices": {"megan": second.id},
+            "median_score_assignments": {"megan": [second.id]},
+        }
+        response = self.client.post(reverse("save_scores"), data=json.dumps({
+            "presentation_id": self.presentation.presentation_id,
+            "selected_date": "2026-03-12",
+            "round_updates": [{"id": second.id, "fields": {"creator": "Jenny", "score_megan": None}}],
+            "presentation_updates": selections,
+        }), content_type="application/json")
+        self.assertEqual(response.status_code, 200)
+        date = {"date": "2026-03-12"}
+        rows = self.client.get(reverse("scoresheet_bootstrap"), date).json()["rounds"]
+        self.assertEqual(
+            [(r["id"], r["title"], r["creator"], r["score_megan"]) for r in rows],
+            [(self.round.id, "Round 1", "Alex", 7), (second.id, "Round 1", "Jenny", None)],
+        )
+        meta = self.client.get(reverse("scoresheet_presentation_meta"), date).json()["selected_presentation"]
+        for field, value in selections.items():
+            self.assertEqual(meta[field], value)
+
+        second.refresh_from_db()
+        self.presentation.refresh_from_db()
+        rounds = [second, self.round]
+        self.assertEqual(round_selection_ids("Round 1", rounds), [self.round.id])
+        totals = _build_profile_night_final_totals(rounds, self.presentation)
+        self.assertEqual(totals["score_megan"], 7 + 9 + 9)
+        self.assertEqual(totals["score_jenny"], 9)
 
     def test_patch_save_updates_only_changed_fields_and_broadcasts_after_commit(self):
         AnswerSheetEntry.objects.create(
@@ -339,6 +376,7 @@ class ScoresheetSyncTests(TestCase):
             self.assertEqual(response.status_code, 200)
             self.assertEqual(len(callbacks), 1)
             created_round = GPTriviaRound.objects.get(round_number=2, date=datetime.date(2026, 3, 12))
+            self.assertEqual(created_round.max_score, 10)
             callbacks[0]()
 
         broadcast.assert_called_once()

@@ -3,6 +3,8 @@ import {
   applyPatchToPresentationSnapshot,
   applyPatchToRoundSnapshot,
   buildScoresheetPatch,
+  buildPresentationState,
+  makeRoundSnapshot,
   normalizeMedianScoreAssignments,
   normalizeSelectedRounds,
   shouldIgnoreScoresheetMessage,
@@ -17,8 +19,8 @@ import {
 } from './crown';
 import { DEFAULT_VISIBLE_PLAYERS } from './defaultPlayers';
 import {
-  resolveJokerRoundIndices,
-  resolveMedianScoreAssignments,
+  getRoundLabels,
+  resolveRoundSelections,
   resolvePresentationPlayers,
   resolveScoresheetDate,
 } from './presentationData';
@@ -42,6 +44,7 @@ import {
   getRoundScoreValue,
   getPlayerStorageKey,
   removePlayerFromRound,
+  setRoundCreator,
 } from './playerScores';
 import {
   getNormalizedStylePoints,
@@ -53,12 +56,12 @@ import {
 } from './stylePoints';
 import { getScoreCellJokerAction } from './scoreCellMenu';
 import {
-  clearCreatorScoreForRound,
   comparePlayersForDisplay,
   getDisplayedCreatorBonus,
   getDisplayedFinalTotal,
   getDisplayedJokerBonus,
-  getDisplayedRoundScore,
+  getRoundMedian,
+  getHighestScoringRoundIds,
   getRoundScoreForDisplay,
   getSortableFinalTotal,
 } from './scoreTotals';
@@ -82,23 +85,11 @@ describe('scoresheet sync helpers', () => {
           cooperative: false,
           notes: '',
           link: 'https://example.com/round-1',
-          score_alex: 5,
+          score_alex: 8.5,
           score_megan: 7,
         },
       ],
-      roundCreators: { 'Round 1': 'Alex' },
-      secondaryRoundCreators: { 'Round 1': '' },
-      selectedMajorCategories: { 'Round 1': 'Science' },
-      selectedMinor1Categories: { 'Round 1': 'Physics' },
-      selectedMinor2Categories: { 'Round 1': 'Space' },
-      maxScores: { 'Round 1': 10 },
-      isReplay: { 'Round 1': false },
-      cooperativeStatus: { 'Round 1': false },
-      scores: {
-        score_alex: { 'Round 1': 8.5 },
-        score_megan: { 'Round 1': 7 },
-      },
-      selectedRounds: { score_alex: 'Round 1' },
+      selectedRounds: { score_alex: [1] },
       medianScoreAssignments: {},
       players: ['score_alex', 'score_megan'],
       host: 'Jenny',
@@ -164,7 +155,7 @@ describe('scoresheet sync helpers', () => {
       ],
       presentation_updates: {
         host: 'Jenny',
-        joker_round_indices: { alex: 'Round 1' },
+        joker_round_indices: { alex: 1 },
         notes: 'Updated notes',
         style_points: { Alex: 1.5 },
       },
@@ -229,29 +220,40 @@ describe('scoresheet sync helpers', () => {
     expect(nextPresentationSnapshot.style_points).toEqual({ Alex: 1.5 });
   });
 
-  test('normalizeSelectedRounds preserves a second joker selection when present', () => {
-    expect(
-      normalizeSelectedRounds({
-        score_alex: ['Round 1', 'Round 2'],
-        score_megan: 'Round 3',
-      }),
-    ).toEqual({
-      alex: ['Round 1', 'Round 2'],
-      megan: 'Round 3',
+  test('joker and median selections round trip as IDs, including after a rename or reorder', () => {
+    const rounds = [{ id: 8, title: 'Renamed' }, { id: 6, title: 'Other' }];
+    const selections = { score_alex: [6, 8], score_megan: [8] };
+    const jokers = normalizeSelectedRounds(selections);
+    const medians = normalizeMedianScoreAssignments(selections);
+    expect(jokers).toEqual({ alex: [6, 8], megan: 8 });
+    expect(medians).toEqual({ alex: [6, 8], megan: [8] });
+    expect(resolveRoundSelections(JSON.stringify(jokers), rounds, 2)).toEqual(selections);
+    expect(resolveRoundSelections(medians, rounds)).toEqual(selections);
+  });
+
+  test('legacy selections resolve to the first matching column, not every duplicate or a numeric ID', () => {
+    const rounds = [
+      { id: 1984, title: 'Shared' }, { id: 4, title: 'Shared' }, { id: 8, title: '1984' },
+    ];
+    expect([...getRoundLabels(rounds).values()]).toEqual(['R1: Shared', 'R2: Shared', '1984']);
+    expect(resolveRoundSelections({ alex: ['Shared', '1984'], jenny: 4, debi: 45 }, rounds)).toEqual({
+      score_alex: [1984, 8], score_jenny: [4],
     });
   });
 
-  test('median assignments use player storage keys and preserve multiple rounds', () => {
-    expect(normalizeMedianScoreAssignments({
-      score_alex: ['Round 1', 'Round 2'],
-      score_megan: 'Round 3',
-    })).toEqual({
-      alex: ['Round 1', 'Round 2'],
-      megan: ['Round 3'],
+  test('editing a creator changes only the targeted same-named round and its score', () => {
+    const rounds = [
+      { id: 42, round_number: 1, title: 'Shared', creator: 'Megan', score_alex: 8, date: '2026-03-12' },
+      { id: 31, round_number: 2, title: 'Shared', creator: 'Jenny', score_alex: 5, date: '2026-03-12' },
+    ];
+    const patch = buildScoresheetPatch({
+      selectedDate: '2026-03-12',
+      rounds: [rounds[0], setRoundCreator(rounds[1], 'creator', 'Alex')],
+      serverRoundSnapshot: Object.fromEntries(rounds.map(round => [round.id, makeRoundSnapshot(round)])),
+      serverPresentationSnapshot: buildPresentationState({ rounds }),
     });
-    expect(resolveMedianScoreAssignments('{"alex": ["Round 1"]}')).toEqual({
-      alex: ['Round 1'],
-    });
+    expect(patch.round_updates).toEqual([{ id: 31, fields: { creator: 'Alex', score_alex: null } }]);
+    expect(patch.presentation_updates).toEqual({ creator_list: ['Megan', 'Alex'] });
   });
 
   test('applyPresentationFieldsForSelectedDate updates the selected presentation row in memory', () => {
@@ -398,8 +400,10 @@ describe('scoresheet player defaults', () => {
     ).toEqual(['score_alex', 'score_megan']);
 
     expect(
-      resolveJokerRoundIndices({ alex: 'Round 1', megan: 'Round 2' }),
-    ).toEqual({ alex: 'Round 1', megan: 'Round 2' });
+      resolveRoundSelections({ alex: 'Round 1', megan: 7 }, [
+        { id: 9, title: 'Round 1' }, { id: 7, title: 'Round 2' },
+      ]),
+    ).toEqual({ score_alex: [9], score_megan: [7] });
   });
 
   test('normalizes saved arbitrary player names into score fields', () => {
@@ -600,31 +604,31 @@ describe('scoresheet joker roulette helpers', () => {
   });
 
   test('picks a valid roulette index from the available rounds', () => {
-    expect(pickJokerRouletteIndex(['Round 1', 'Round 2', 'Round 3'], () => 0)).toBe(0);
-    expect(pickJokerRouletteIndex(['Round 1', 'Round 2', 'Round 3'], () => 0.61)).toBe(1);
-    expect(pickJokerRouletteIndex(['Round 1', 'Round 2', 'Round 3'], () => 0.99)).toBe(2);
+    expect(pickJokerRouletteIndex([1, 2, 3], () => 0)).toBe(0);
+    expect(pickJokerRouletteIndex([1, 2, 3], () => 0.61)).toBe(1);
+    expect(pickJokerRouletteIndex([1, 2, 3], () => 0.99)).toBe(2);
     expect(pickJokerRouletteIndex([], () => 0.4)).toBeNull();
   });
 
   test('builds a slowing roulette sequence that lands on the requested round', () => {
     const sequence = buildJokerRouletteSequence(
-      ['Round 1', 'Round 2', 'Round 3'],
+      [1, 2, 3],
       1,
       { minDelay: 50, maxDelay: 200, fastDurationMs: 150, slowdownCycles: 1 },
     );
 
-    expect(sequence.slice(0, 3).map(step => step.title)).toEqual([
-      'Round 1',
-      'Round 2',
-      'Round 3',
+    expect(sequence.slice(0, 3).map(step => step.roundId)).toEqual([
+      1,
+      2,
+      3,
     ]);
     expect(sequence.slice(0, 3).every(step => step.delay === 50)).toBe(true);
     expect(sequence[0].delay).toBeLessThan(sequence[sequence.length - 1].delay);
-    expect(sequence[sequence.length - 1].title).toBe('Round 2');
+    expect(sequence[sequence.length - 1].roundId).toBe(2);
   });
 
   test('default roulette timing keeps a short fast phase and then slows down gradually', () => {
-    const sequence = buildJokerRouletteSequence(['Round 1', 'Round 2', 'Round 3'], 2);
+    const sequence = buildJokerRouletteSequence([1, 2, 3], 2);
 
     expect(sequence.slice(0, 14).every(step => step.delay <= 40)).toBe(true);
     const firstSlowdownStep = sequence.find(step => step.delay > 35);
@@ -634,25 +638,25 @@ describe('scoresheet joker roulette helpers', () => {
     expect(sequence.length).toBeLessThan(28);
     expect(sequence[sequence.length - 1].delay).toBeGreaterThanOrEqual(680);
     expect(sequence[sequence.length - 1].delay).toBeLessThanOrEqual(740);
-    expect(sequence[sequence.length - 1].title).toBe('Round 3');
+    expect(sequence[sequence.length - 1].roundId).toBe(3);
   });
 
   test('extends late high-score highlights slightly longer during roulette slowdown', () => {
     const sequence = buildJokerRouletteSequence(
-      ['Round 1', 'Round 2', 'Round 3'],
+      [1, 2, 3],
       2,
       {
         minDelay: 50,
         maxDelay: 200,
         fastDurationMs: 150,
         slowdownCycles: 1,
-        holdLongerForTitles: ['Round 2'],
+        holdLongerForRoundIds: [2],
         latePhaseThresholdMs: 1000,
         latePhaseHoldMultiplier: 1.1,
       },
     );
 
-    const extendedSteps = sequence.filter(step => step.title === 'Round 2' && step.shouldHoldLonger);
+    const extendedSteps = sequence.filter(step => step.roundId === 2 && step.shouldHoldLonger);
     expect(extendedSteps.length).toBeGreaterThan(0);
     expect(extendedSteps.every(step => step.delay > 50)).toBe(true);
   });
@@ -701,40 +705,29 @@ describe('scoresheet style point helpers', () => {
 describe('scoresheet total helpers', () => {
   test('displayed total matches displayed row values and bonuses', () => {
     const rounds = [
-      { title: 'Round 1', creator: 'Megan', score_alex: 0.335 },
-      { title: 'Round 2', creator: 'Alex', score_alex: 1.555 },
-      { title: 'Round 3', creator: 'Jenny', score_alex: 2.005 },
+      { id: 1, title: 'Round 1', creator: 'Megan', score_alex: 0.335 },
+      { id: 2, title: 'Round 2', creator: 'Alex', score_alex: 1.555 },
+      { id: 3, title: 'Round 3', creator: 'Jenny', score_alex: 2.005 },
     ];
-    const scores = {
-      score_alex: {
-        'Round 1': 0.335,
-        'Round 2': 1.555,
-        'Round 3': 2.005,
-      },
-    };
-    const medianScores = [0.444, 0.888, 0.111];
+    const medianScores = { 1: 0.444, 2: 0.888, 3: 0.111 };
 
     const displayedRoundSum = rounds.reduce(
-      (sum, round) => sum + getDisplayedRoundScore(scores, 'score_alex', round),
+      (sum, round) => sum + getRoundScoreForDisplay(round, 'score_alex'),
       0,
     );
-    const displayedJokerBonus = getDisplayedJokerBonus(rounds, scores, 'score_alex', 'Round 3', medianScores);
-    const displayedCreatorBonus = getDisplayedCreatorBonus(rounds, 'score_alex', 'Round 3', medianScores);
+    const displayedJokerBonus = getDisplayedJokerBonus(rounds, 'score_alex', [3], medianScores);
+    const displayedCreatorBonus = getDisplayedCreatorBonus(rounds, 'score_alex', medianScores);
 
-    expect(getDisplayedFinalTotal(rounds, scores, 'score_alex', 'Round 3', medianScores)).toBe(
+    expect(getDisplayedFinalTotal(rounds, 'score_alex', [3], medianScores)).toBe(
       parseFloat((displayedRoundSum + displayedJokerBonus + displayedCreatorBonus).toFixed(2)),
     );
   });
 
   test('tiebreak winner sorts above other players with the same total', () => {
     const rounds = [
-      { title: 'Round 1', creator: 'Alex', score_alex: 8, score_megan: 8 },
-      { title: 'Round 2', creator: 'Jenny', score_alex: 2, score_megan: 2 },
+      { id: 1, title: 'Round 1', creator: 'Alex', score_alex: 8, score_megan: 8 },
+      { id: 2, title: 'Round 2', creator: 'Jenny', score_alex: 2, score_megan: 2 },
     ];
-    const scores = {
-      score_alex: { 'Round 1': 8, 'Round 2': 2 },
-      score_megan: { 'Round 1': 8, 'Round 2': 2 },
-    };
     const players = ['score_alex', 'score_megan'];
 
     expect(comparePlayersForDisplay({
@@ -742,9 +735,8 @@ describe('scoresheet total helpers', () => {
       playerB: 'score_alex',
       players,
       rounds,
-      scores,
       selectedRounds: {},
-      medianScores: [],
+      medianScores: {},
       tiebreakWinner: 'Alex',
       isSortAscending: false,
     })).toBeGreaterThan(0);
@@ -754,9 +746,8 @@ describe('scoresheet total helpers', () => {
       playerB: 'score_megan',
       players,
       rounds,
-      scores,
       selectedRounds: {},
-      medianScores: [],
+      medianScores: {},
       tiebreakWinner: 'Alex',
       isSortAscending: true,
     })).toBeLessThan(0);
@@ -764,13 +755,9 @@ describe('scoresheet total helpers', () => {
 
   test('tiebreak winner does not jump above a player with a higher total', () => {
     const rounds = [
-      { title: 'Round 1', creator: 'Alex', score_alex: 8, score_megan: 10 },
-      { title: 'Round 2', creator: 'Jenny', score_alex: 2, score_megan: 2 },
+      { id: 1, title: 'Round 1', creator: 'Alex', score_alex: 8, score_megan: 10 },
+      { id: 2, title: 'Round 2', creator: 'Jenny', score_alex: 2, score_megan: 2 },
     ];
-    const scores = {
-      score_alex: { 'Round 1': 8, 'Round 2': 2 },
-      score_megan: { 'Round 1': 10, 'Round 2': 2 },
-    };
     const players = ['score_alex', 'score_megan'];
 
     expect(comparePlayersForDisplay({
@@ -778,9 +765,8 @@ describe('scoresheet total helpers', () => {
       playerB: 'score_megan',
       players,
       rounds,
-      scores,
       selectedRounds: {},
-      medianScores: [],
+      medianScores: {},
       tiebreakWinner: 'Alex',
       isSortAscending: false,
     })).toBeGreaterThan(0);
@@ -788,201 +774,139 @@ describe('scoresheet total helpers', () => {
 
   test('blank nights stay blank in creator bonus and total cells', () => {
     const rounds = [
-      { title: 'Round 1', creator: 'Megan', score_alex: null },
-      { title: 'Round 2', creator: 'Jenny', score_alex: null },
+      { id: 1, title: 'Round 1', creator: 'Megan', score_alex: null },
+      { id: 2, title: 'Round 2', creator: 'Jenny', score_alex: null },
     ];
-    const scores = {
-      score_alex: {
-        'Round 1': null,
-        'Round 2': null,
-      },
-    };
 
-    expect(getDisplayedCreatorBonus(rounds, 'score_alex', 'Select', [null, null])).toBeNull();
-    expect(getDisplayedFinalTotal(rounds, scores, 'score_alex', 'Select', [null, null])).toBeNull();
-    expect(getSortableFinalTotal(rounds, scores, 'score_alex', 'Select', [null, null])).toBe(0);
+    expect(getDisplayedCreatorBonus(rounds, 'score_alex', {})).toBeNull();
+    expect(getDisplayedFinalTotal(rounds, 'score_alex', [], {})).toBeNull();
+    expect(getSortableFinalTotal(rounds, 'score_alex', [], {})).toBe(0);
   });
 
   test('actual entered zeroes still display as zero', () => {
     const rounds = [
-      { title: 'Round 1', creator: 'Alex', score_alex: 0 },
+      { id: 1, title: 'Round 1', creator: 'Alex', score_alex: 0 },
     ];
-    const scores = {
-      score_alex: {
-        'Round 1': 0,
-      },
-    };
 
-    expect(getDisplayedCreatorBonus(rounds, 'score_alex', 'Select', [0])).toBe(0);
-    expect(getDisplayedJokerBonus(rounds, scores, 'score_alex', 'Round 1', [0])).toBe(0);
-    expect(getDisplayedFinalTotal(rounds, scores, 'score_alex', 'Round 1', [0])).toBe(0);
+    expect(getDisplayedCreatorBonus(rounds, 'score_alex', { 1: 0 })).toBe(0);
+    expect(getDisplayedJokerBonus(rounds, 'score_alex', [1], { 1: 0 })).toBe(0);
+    expect(getDisplayedFinalTotal(rounds, 'score_alex', [1], { 1: 0 })).toBe(0);
   });
 
   test('creator and joker on the same round double-count the creator bonus', () => {
     const rounds = [
-      { title: 'Round 1', creator: 'Alex', score_alex: null },
-      { title: 'Round 2', creator: 'Megan', score_alex: 7 },
+      { id: 1, title: 'Round 1', creator: 'Alex', score_alex: null },
+      { id: 2, title: 'Round 2', creator: 'Megan', score_alex: 7 },
     ];
-    const scores = {
-      score_alex: {
-        'Round 1': null,
-        'Round 2': 7,
-      },
-    };
-    const medianScores = [8.5, 6];
+    const medianScores = { 1: 8.5, 2: 6 };
 
-    expect(getDisplayedCreatorBonus(rounds, 'score_alex', 'Round 1', medianScores)).toBe(8.5);
-    expect(getDisplayedJokerBonus(rounds, scores, 'score_alex', 'Round 1', medianScores)).toBe(8.5);
-    expect(getDisplayedFinalTotal(rounds, scores, 'score_alex', 'Round 1', medianScores)).toBe(24);
-    expect(getSortableFinalTotal(rounds, scores, 'score_alex', 'Round 1', medianScores)).toBe(24);
+    expect(getDisplayedCreatorBonus(rounds, 'score_alex', medianScores)).toBe(8.5);
+    expect(getDisplayedJokerBonus(rounds, 'score_alex', [1], medianScores)).toBe(8.5);
+    expect(getDisplayedFinalTotal(rounds, 'score_alex', [1], medianScores)).toBe(24);
+    expect(getSortableFinalTotal(rounds, 'score_alex', [1], medianScores)).toBe(24);
   });
 
   test('secondary creators receive creator bonus and joker bonus on their round', () => {
     const rounds = [
-      { title: 'Round 1', creator: 'Megan', secondary_creator: 'Alex', score_alex: null },
-      { title: 'Round 2', creator: 'Jenny', score_alex: 7 },
+      { id: 1, title: 'Round 1', creator: 'Megan', secondary_creator: 'Alex', score_alex: null },
+      { id: 2, title: 'Round 2', creator: 'Jenny', score_alex: 7 },
     ];
-    const scores = {
-      score_alex: {
-        'Round 1': null,
-        'Round 2': 7,
-      },
-    };
-    const medianScores = [8.5, 6];
+    const medianScores = { 1: 8.5, 2: 6 };
 
-    expect(getDisplayedCreatorBonus(rounds, 'score_alex', 'Round 1', medianScores)).toBe(8.5);
-    expect(getDisplayedJokerBonus(rounds, scores, 'score_alex', 'Round 1', medianScores)).toBe(8.5);
-    expect(getDisplayedFinalTotal(rounds, scores, 'score_alex', 'Round 1', medianScores)).toBe(24);
+    expect(getDisplayedCreatorBonus(rounds, 'score_alex', medianScores)).toBe(8.5);
+    expect(getDisplayedJokerBonus(rounds, 'score_alex', [1], medianScores)).toBe(8.5);
+    expect(getDisplayedFinalTotal(rounds, 'score_alex', [1], medianScores)).toBe(24);
   });
 
   test('two joker rounds split the bonus evenly', () => {
     const rounds = [
-      { title: 'Round 1', creator: 'Megan', score_alex: 8 },
-      { title: 'Round 2', creator: 'Jenny', score_alex: 6 },
+      { id: 1, title: 'Round 1', creator: 'Megan', score_alex: 8 },
+      { id: 2, title: 'Round 2', creator: 'Jenny', score_alex: 6 },
     ];
-    const scores = {
-      score_alex: {
-        'Round 1': 8,
-        'Round 2': 6,
-      },
-    };
 
-    expect(getDisplayedJokerBonus(rounds, scores, 'score_alex', ['Round 1', 'Round 2'], [null, null])).toBe(7);
-    expect(getDisplayedFinalTotal(rounds, scores, 'score_alex', ['Round 1', 'Round 2'], [null, null])).toBe(21);
-    expect(getSortableFinalTotal(rounds, scores, 'score_alex', ['Round 1', 'Round 2'], [null, null])).toBe(21);
+    expect(getDisplayedJokerBonus(rounds, 'score_alex', [1, 2], {})).toBe(7);
+    expect(getDisplayedFinalTotal(rounds, 'score_alex', [1, 2], {})).toBe(21);
+    expect(getSortableFinalTotal(rounds, 'score_alex', [1, 2], {})).toBe(21);
   });
 
   test('median assignments replace the visible score, total, and joker bonus', () => {
     const rounds = [
-      { title: 'Round 1', creator: 'Megan', score_alex: 2 },
-      { title: 'Round 2', creator: 'Jenny', score_alex: 6 },
+      { id: 1, title: 'Round 1', creator: 'Megan', score_alex: 2 },
+      { id: 2, title: 'Round 2', creator: 'Jenny', score_alex: 6 },
     ];
-    const scores = {
-      score_alex: {
-        'Round 1': 2,
-        'Round 2': 6,
-      },
-    };
-    const medianScores = [8, 5];
-    const medianAssignments = { score_alex: ['Round 1'] };
+    const medianScores = { 1: 8, 2: 5 };
+    const medianAssignments = { score_alex: [1] };
 
     expect(getRoundScoreForDisplay(
-      rounds,
-      scores,
-      'score_alex',
       rounds[0],
+      'score_alex',
       medianScores,
       medianAssignments,
     )).toBe(8);
     expect(getDisplayedJokerBonus(
       rounds,
-      scores,
       'score_alex',
-      'Round 1',
+      [1],
       medianScores,
       medianAssignments,
     )).toBe(8);
     expect(getDisplayedFinalTotal(
       rounds,
-      scores,
       'score_alex',
-      'Round 1',
+      [1],
       medianScores,
       medianAssignments,
     )).toBe(22);
   });
 
   test('score cell joker menu requires Alt to expose the second joker action', () => {
-    expect(getScoreCellJokerAction(['Round 1'], 'Round 2', false)).toEqual({
+    expect(getScoreCellJokerAction([1], 2, false)).toEqual({
       label: 'Set as Joker',
       mode: 'primary',
     });
 
-    expect(getScoreCellJokerAction(['Round 1'], 'Round 2', true)).toEqual({
+    expect(getScoreCellJokerAction([1], 2, true)).toEqual({
       label: 'Add as 2nd Joker',
       mode: 'secondary',
     });
 
-    expect(getScoreCellJokerAction(['Round 1', 'Round 2'], 'Round 3', true)).toEqual({
+    expect(getScoreCellJokerAction([1, 2], 3, true)).toEqual({
       label: 'Replace 2nd Joker',
       mode: 'secondary',
     });
 
-    expect(getScoreCellJokerAction(['Round 1', 'Round 2'], 'Round 2', false)).toEqual({
+    expect(getScoreCellJokerAction([1, 2], 2, false)).toEqual({
       label: 'Clear Joker',
       mode: 'clear',
     });
   });
 
-  test('duplicate titles still produce a total that matches the visible cells', () => {
+  test('duplicate titles have independent scores, medians, and joker bonuses', () => {
     const rounds = [
-      { title: 'Shared Title', creator: 'Megan', score_alex: 1 },
-      { title: 'Shared Title', creator: 'Jenny', score_alex: 5 },
+      { id: 41, title: 'Shared', creator: 'Megan', score_alex: 1, score_zach: 7 },
+      { id: 93, title: 'Shared', creator: 'Jenny', score_alex: 5, score_zach: 9 },
     ];
-    const scores = {
-      score_alex: {
-        'Shared Title': 4,
-      },
-    };
-
-    expect(getDisplayedRoundScore(scores, 'score_alex', rounds[0])).toBe(4);
-    expect(getDisplayedRoundScore(scores, 'score_alex', rounds[1])).toBe(4);
-    expect(getDisplayedFinalTotal(rounds, scores, 'score_alex', 'Select', [])).toBe(8);
+    const assignments = { score_alex: [93] };
+    const medians = Object.fromEntries(rounds.map(round => [round.id, getRoundMedian(round, assignments)]));
+    expect(medians).toEqual({ 41: 4, 93: 9 });
+    expect(getDisplayedFinalTotal(rounds, 'score_alex', [], medians)).toBe(6);
+    expect(getDisplayedFinalTotal(rounds, 'score_alex', [41], medians)).toBe(7);
+    expect(getDisplayedFinalTotal(rounds, 'score_alex', [93], medians)).toBe(11);
+    expect(getDisplayedFinalTotal(rounds, 'score_alex', [41, 93], medians)).toBe(9);
+    expect(getDisplayedFinalTotal(rounds, 'score_alex', [93], medians, assignments)).toBe(19);
+    expect(getDisplayedCreatorBonus(rounds, 'score_megan', medians)).toBe(4);
+    expect(getDisplayedCreatorBonus(rounds, 'score_jenny', medians)).toBe(9);
+    expect(getHighestScoringRoundIds(rounds, 'score_alex', medians, assignments)).toEqual([93]);
   });
 
   test('creator change clears the transformed creator score for tracked players', () => {
-    expect(
-      clearCreatorScoreForRound(
-        {
-          score_dan: { 'Round 1': 7 },
-          score_alex: { 'Round 1': 5 },
-        },
-        ['score_alex', 'score_dan'],
-        'Round 1',
-        'Dad',
-      ),
-    ).toEqual({
-      score_dan: { 'Round 1': null },
-      score_alex: { 'Round 1': 5 },
-    });
+    expect(setRoundCreator({ score_dan: 7, score_alex: 5 }, 'creator', 'Dad'))
+      .toMatchObject({ score_dan: null, score_alex: 5 });
   });
 
   test('creator change clears both creator scores when a round has two creators', () => {
-    expect(
-      clearCreatorScoreForRound(
-        {
-          score_alex: { 'Round 1': 5 },
-          score_megan: { 'Round 1': 7 },
-          score_zach: { 'Round 1': 9 },
-        },
-        ['score_alex', 'score_megan', 'score_zach'],
-        'Round 1',
-        ['Alex', 'Megan'],
-      ),
-    ).toEqual({
-      score_alex: { 'Round 1': null },
-      score_megan: { 'Round 1': null },
-      score_zach: { 'Round 1': 9 },
-    });
+    const round = { creator: 'Alex', score_alex: 5, score_megan: 7, score_zach: 9 };
+    expect(setRoundCreator(round, 'secondary_creator', 'Megan'))
+      .toMatchObject({ score_alex: null, score_megan: null, score_zach: 9 });
   });
 });

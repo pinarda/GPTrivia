@@ -465,6 +465,24 @@ class PlayerAnalysisPlotTests(TestCase):
         self.assertAlmostEqual(data['adjusted_scores'][1], -2.3333333333, places=6)
         self.assertAlmostEqual(data['adjusted_scores'][2], 4.6666666667, places=6)
 
+    def test_joker_credits_only_selected_round_when_titles_match(self):
+        for number, creator in enumerate(["Jenny", "Chris"], start=1):
+            selected = GPTriviaRound.objects.create(
+                creator=creator, title="Same title", date="2024-02-01", round_number=number,
+                max_score=10, score_alex=number * 4, score_jenny=5, score_chris=6,
+            )
+        MergedPresentation.objects.create(
+            name="02.01.2024", presentation_id="pres-1", round_names=["Same title"] * 2,
+            creator_list=["Jenny", "Chris"], joker_round_indices={"alex": selected.id},
+        )
+        response = self.client.get(reverse('player_analysis_plot'), {
+            'chart_type': 'joker_creator_summary', 'player': 'Alex',
+        })
+        self.assertEqual(response.json()['labels'], ['Chris'])
+        self.assertEqual(response.json()['avg_jokered_scores'], [0.8])
+        percentage = self.client.get(reverse('player_analysis_plot'), {'chart_type': 'joker_percentage'})
+        self.assertEqual(percentage.json()['Alex'], 1.0)
+
     def test_joker_creator_and_category_summaries(self):
         GPTriviaRound.objects.create(
             creator="Jenny",

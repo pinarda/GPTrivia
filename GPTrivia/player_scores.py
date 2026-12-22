@@ -211,6 +211,27 @@ def round_has_any_score(round_obj):
     return any(value is not None for value in get_round_score_map(round_obj).values())
 
 
+def round_selection_ids(selection, rounds, *, limit=None):
+    """New selections are integer IDs. Resolve legacy titles once, in scoresheet order."""
+    refs = selection if isinstance(selection, list) else [selection]
+    selected = []
+    for ref in refs:
+        if type(ref) is int:
+            match = next((row for row in rounds if row.id == ref), None)
+        elif isinstance(ref, str) and ref and ref != 'Select':
+            title = ref.replace('~~~~', "'")
+            match = min(
+                (row for row in rounds if row.title == title),
+                key=lambda row: (row.round_number, row.id),
+                default=None,
+            )
+        else:
+            continue
+        if match and match.id not in selected:
+            selected.append(match.id)
+    return selected[:limit]
+
+
 def flatten_round_for_analysis(round_obj, include_null_fixed=True):
     round_data = {field: getattr(round_obj, field) for field in ROUND_BASE_FIELDS}
     round_data.update(get_round_score_map(round_obj, include_null_fixed=include_null_fixed))

@@ -20,6 +20,7 @@ from .player_scores import (
     get_round_score_map,
     get_player_color,
     player_field_for_name,
+    round_selection_ids,
 )
 
 ANALYSIS_INTERMEDIATE_CACHE_TTL_SECONDS = 60 * 60 * 24
@@ -1098,17 +1099,6 @@ class PlayerAnalysisPlot(View):
         return fallback
 
     @staticmethod
-    def _selected_joker_titles(selection):
-        if isinstance(selection, list):
-            return list(dict.fromkeys(
-                title for title in selection
-                if title and title != 'Select'
-            ))[:2]
-        if isinstance(selection, str) and selection and selection != 'Select':
-            return [selection]
-        return []
-
-    @staticmethod
     def _presentation_date(name):
         if not name:
             return pd.NaT
@@ -1128,7 +1118,7 @@ class PlayerAnalysisPlot(View):
         }
         return {candidate for candidate in candidates if candidate}
 
-    def _selected_titles_for_player(self, joker_round_indices, player_name):
+    def _joker_selection_for_player(self, joker_round_indices, player_name):
         joker_map = self._parse_analysis_json(joker_round_indices, {})
         if not isinstance(joker_map, dict):
             return []
@@ -1136,7 +1126,7 @@ class PlayerAnalysisPlot(View):
         key_candidates = self._player_key_candidates(player_name)
         for key, value in joker_map.items():
             if str(key).strip() in key_candidates or str(key).strip().lower() in key_candidates:
-                return self._selected_joker_titles(value)
+                return value
         return []
 
     def _effective_joker_round_score(self, round_obj, player_field):
@@ -1184,24 +1174,19 @@ class PlayerAnalysisPlot(View):
             if pd.isna(presentation_date):
                 continue
 
-            joker_titles = self._selected_titles_for_player(
+            selection = self._joker_selection_for_player(
                 getattr(presentation, 'joker_round_indices', None),
                 player,
             )
-            if not joker_titles:
+            if not selection:
                 continue
 
-            date_value = presentation_date.date()
-            rounds_on_date = list(self._apply_misc_filters(GPTriviaRound.objects.filter(date=date_value), misc))
-            if not rounds_on_date:
-                continue
-
-            for round_title in joker_titles:
-                matching_round = next(
-                    (round_obj for round_obj in rounds_on_date if round_obj.title == round_title),
-                    None,
-                )
-                if not matching_round:
+            rounds_on_date = list(GPTriviaRound.objects.filter(date=presentation_date.date()))
+            selected_ids = round_selection_ids(selection, rounds_on_date, limit=2)
+            for matching_round in rounds_on_date:
+                if matching_round.id not in selected_ids:
+                    continue
+                if matching_round.cooperative and not self._should_include_coop(misc):
                     continue
                 if creator:
                     round_creator_labels = {
@@ -1362,9 +1347,9 @@ class PlayerAnalysisPlot(View):
         # Iterate over each trivia night in the merged presentations
         for index, row in merged_df.iterrows():
             date = row['date']
-            joker_indices = row['joker_round_indices']
-            round_names = row['round_names']
-            creators = row['creator_list']
+            joker_indices = self._parse_analysis_json(row['joker_round_indices'], {})
+            if not isinstance(joker_indices, dict):
+                continue
 
             # Filter rounds that match the current date
             rounds_on_date = rounds_df[rounds_df['date'] == date]
@@ -1376,21 +1361,19 @@ class PlayerAnalysisPlot(View):
             result[str(date.date())] = {}
 
             # Iterate over each player's jokered round
-            for player, joker_round_name in joker_indices.items():
+            round_rows = list(rounds_on_date.itertuples(index=False))
+            for player, selection in joker_indices.items():
                 player_column = player_field_for_name(player)
 
                 if player_column not in rounds_on_date.columns:
                     continue
 
-                d = rounds_on_date[rounds_on_date['title'] == joker_round_name]
-
-                if d.empty:
+                selected_ids = round_selection_ids(selection, round_rows, limit=2)
+                if not selected_ids:
                     continue
-                joker_round_score = \
-                    d[player_column].values[0]
-
-                other_scores = rounds_on_date[rounds_on_date['title'] != joker_round_name][
-                    player_column].dropna().values
+                selected_mask = rounds_on_date['id'].isin(selected_ids)
+                joker_round_score = rounds_on_date.loc[selected_mask, player_column].max()
+                other_scores = rounds_on_date.loc[~selected_mask, player_column].dropna().values
 
                 highest_other_score = max(other_scores) if len(other_scores) > 0 else 0
 

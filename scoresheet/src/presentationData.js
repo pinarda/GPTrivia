@@ -14,6 +14,11 @@ export function parsePresentationJson(value, fallback) {
   }
 
   try {
+    return JSON.parse(value);
+  } catch {
+    // Older responses use Python dictionary syntax.
+  }
+  try {
     return JSON.parse(
       value
         .replace(/'/g, '"')
@@ -37,12 +42,30 @@ export function resolvePresentationPlayers(playerList, defaultPlayers) {
     .filter(Boolean);
 }
 
-export function resolveJokerRoundIndices(jokerRoundIndices) {
-  return parsePresentationJson(jokerRoundIndices, {});
+// Legacy selections were titles. Numbers are database IDs, even when a title is numeric.
+export function resolveRoundSelections(stored, rounds, limit = rounds.length) {
+  const selections = {};
+  const validIds = new Set(rounds.map(round => round.id));
+  for (const [player, selection] of Object.entries(parsePresentationJson(stored, {}) || {})) {
+    const field = getPlayerFieldForName(player);
+    const refs = Array.isArray(selection) ? selection : [selection];
+    const ids = refs.map(ref => {
+      if (typeof ref === 'number') return ref;
+      if (!ref || ref === 'Select' || typeof ref !== 'string') return null;
+      return rounds.find(round => round.title === ref.replace(/~~~~/g, "'"))?.id;
+    }).filter(id => validIds.has(id));
+    if (field && ids.length) selections[field] = [...new Set(ids)].slice(0, limit);
+  }
+  return selections;
 }
 
-export function resolveMedianScoreAssignments(medianScoreAssignments) {
-  return parsePresentationJson(medianScoreAssignments, {});
+export function getRoundLabels(rounds) {
+  const counts = new Map();
+  rounds.forEach(({ title }) => counts.set(title, (counts.get(title) || 0) + 1));
+  return new Map(rounds.map(({ id, title }, index) => [
+    id,
+    !title ? `Round ${index + 1}` : counts.get(title) > 1 ? `R${index + 1}: ${title}` : title,
+  ]));
 }
 
 export function resolveScoresheetDate(selectedDate, requestedDate, availableDates) {

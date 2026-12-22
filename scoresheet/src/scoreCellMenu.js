@@ -1,8 +1,8 @@
-export function getScoreCellJokerAction(currentJokerRounds, roundTitle, secondaryJokerMode = false) {
+export function getScoreCellJokerAction(currentJokerRounds, roundId, secondaryJokerMode = false) {
   const normalizedRounds = Array.isArray(currentJokerRounds)
     ? currentJokerRounds.filter(Boolean)
     : [];
-  const roundIsJoker = Boolean(roundTitle && normalizedRounds.includes(roundTitle));
+  const roundIsJoker = Boolean(roundId && normalizedRounds.includes(roundId));
 
   if (roundIsJoker) {
     return {

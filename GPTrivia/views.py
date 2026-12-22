@@ -84,6 +84,7 @@ from .player_scores import (
     get_round_score_map,
     player_field_for_name,
     normalize_player_list,
+    round_selection_ids,
     set_round_score_map,
 )
 from .blog_posts import (
@@ -4979,32 +4980,13 @@ def _get_profile_round_creator_fields(round_obj):
     }
 
 
-def _normalize_profile_selected_joker_titles(raw_selection):
-    if isinstance(raw_selection, list):
-        return list(dict.fromkeys(
-            title for title in raw_selection
-            if isinstance(title, str) and title.strip() and title.strip().lower() != 'select'
-        ))[:2]
-    if isinstance(raw_selection, str):
-        normalized_title = raw_selection.strip()
-        if normalized_title and normalized_title.lower() != 'select':
-            return [normalized_title]
-    return []
-
-
-def _normalize_profile_median_round_titles(raw_selection):
-    if isinstance(raw_selection, list):
-        return list(dict.fromkeys(
-            title for title in raw_selection
-            if isinstance(title, str) and title.strip()
-        ))
-    if isinstance(raw_selection, str) and raw_selection.strip():
-        return [raw_selection.strip()]
-    return []
-
-
-def _get_profile_joker_weight(selected_titles):
-    return 0.5 if len(selected_titles) > 1 else 1.0
+def _has_profile_joker_selection(selection):
+    refs = selection if isinstance(selection, list) else [selection]
+    return any(
+        (type(ref) is int and ref > 0)
+        or (isinstance(ref, str) and ref.strip().lower() not in ('', 'select'))
+        for ref in refs
+    )
 
 
 def _build_profile_night_final_totals(night_rounds, presentation):
@@ -5083,21 +5065,21 @@ def _build_profile_night_player_totals(night_rounds, presentation):
         {},
     )
     selected_rounds = {
-        player_field_for_name(player_key): _normalize_profile_selected_joker_titles(round_title)
-        for player_key, round_title in (selected_rounds_raw or {}).items()
-        if player_field_for_name(player_key) and _normalize_profile_selected_joker_titles(round_title)
+        player_field_for_name(player_key): round_selection_ids(selection, night_rounds, limit=2)
+        for player_key, selection in (selected_rounds_raw or {}).items()
+        if player_field_for_name(player_key)
     }
     median_assignments_raw = _parse_profile_presentation_json(
         getattr(presentation, 'median_score_assignments', None) if presentation else None,
         {},
     )
     median_assignments = {
-        player_field_for_name(player_key): set(_normalize_profile_median_round_titles(round_titles))
-        for player_key, round_titles in (median_assignments_raw or {}).items()
+        player_field_for_name(player_key): set(round_selection_ids(selection, night_rounds))
+        for player_key, selection in (median_assignments_raw or {}).items()
         if player_field_for_name(player_key)
     }
 
-    median_scores_by_title = {}
+    median_scores_by_id = {}
     for round_obj in night_rounds:
         score_map = get_round_score_map(round_obj, include_null_fixed=False)
         creator_fields = _get_profile_round_creator_fields(round_obj)
@@ -5106,12 +5088,12 @@ def _build_profile_night_player_totals(night_rounds, presentation):
             for candidate_field, score in score_map.items()
             if (
                 candidate_field not in creator_fields
-                and round_obj.title not in median_assignments.get(candidate_field, set())
+                and round_obj.id not in median_assignments.get(candidate_field, set())
                 and isinstance(score, (int, float))
             )
         ]
         if not score_values:
-            median_scores_by_title[round_obj.title] = None
+            median_scores_by_id[round_obj.id] = None
             continue
 
         score_values.sort()
@@ -5120,7 +5102,7 @@ def _build_profile_night_player_totals(night_rounds, presentation):
             median_value = (score_values[middle_index - 1] + score_values[middle_index]) / 2
         else:
             median_value = score_values[middle_index]
-        median_scores_by_title[round_obj.title] = median_value
+        median_scores_by_id[round_obj.id] = median_value
 
     totals = {}
     overall_round_max_scores = sorted(
@@ -5134,9 +5116,8 @@ def _build_profile_night_player_totals(night_rounds, presentation):
         percentage_score_total = 0
         has_any_value = False
         completed = True
-        selected_round_titles = selected_rounds.get(player_field, [])
-        selected_round_title_set = set(selected_round_titles)
-        joker_weight = _get_profile_joker_weight(selected_round_titles) if selected_round_titles else 0
+        selected_round_ids = selected_rounds.get(player_field, [])
+        joker_weight = 0.5 if len(selected_round_ids) > 1 else 1.0
         percentage_possible_total = 0
 
         for round_obj in night_rounds:
@@ -5147,10 +5128,10 @@ def _build_profile_night_player_totals(night_rounds, presentation):
                 round_obj.creator,
                 getattr(round_obj, 'secondary_creator', ''),
             )
-            median_value = median_scores_by_title.get(round_obj.title)
+            median_value = median_scores_by_id.get(round_obj.id)
             uses_median = (
                 not is_creator
-                and round_obj.title in median_assignments.get(player_field, set())
+                and round_obj.id in median_assignments.get(player_field, set())
             )
             effective_score = median_value if uses_median else player_score
 
@@ -5162,7 +5143,7 @@ def _build_profile_night_player_totals(night_rounds, presentation):
                 has_any_value = True
                 if not is_creator:
                     percentage_score_total += effective_score
-                if round_obj.title in selected_round_title_set and not is_creator:
+                if round_obj.id in selected_round_ids and not is_creator:
                     joker_bonus += effective_score * joker_weight
             elif is_creator:
                 has_any_value = True
@@ -5173,17 +5154,17 @@ def _build_profile_night_player_totals(night_rounds, presentation):
                 if isinstance(median_value, (int, float)):
                     creator_bonus_total += median_value
                     has_any_value = True
-                    if round_obj.title in selected_round_title_set:
+                    if round_obj.id in selected_round_ids:
                         joker_bonus += median_value * joker_weight
 
         if not has_any_value:
             continue
 
         joker_possible_total = 0
-        if selected_round_titles:
+        if selected_round_ids:
             joker_possible_total = sum(
                 round_max * joker_weight
-                for round_max in overall_round_max_scores[:len(selected_round_titles)]
+                for round_max in overall_round_max_scores[:len(selected_round_ids)]
             )
         denominator = percentage_possible_total + joker_possible_total
         totals[player_field] = {
@@ -5331,12 +5312,12 @@ def _build_profile_streak_timeline(all_rounds, player_name):
             {},
         )
         valid_saved_jokers = {
-            storage_key: _normalize_profile_selected_joker_titles(value)
+            storage_key
             for storage_key, value in (joker_rounds_raw or {}).items()
-            if _normalize_profile_selected_joker_titles(value)
+            if _has_profile_joker_selection(value)
         }
         has_saved_joker = any(
-            valid_saved_jokers.get(storage_key)
+            storage_key in valid_saved_jokers
             for storage_key in (player_storage_key, score_field)
             if storage_key
         )
@@ -6550,6 +6531,12 @@ def scoresheet_bootstrap(request):
 
 def _build_scoresheet_presentation_meta_payload(selected_date=''):
     selected_presentation = _get_scoresheet_presentation(selected_date=selected_date)
+    presentation_data = None
+    if selected_presentation is not None:
+        presentation_data = MergedPresentationSerializer(selected_presentation).data
+        # Preserve integer IDs and legacy titles without stringifying JSON as Python literals.
+        for field in ('round_names', 'creator_list', 'joker_round_indices', 'median_score_assignments'):
+            presentation_data[field] = getattr(selected_presentation, field)
     presentation_history = sorted(
         list(
             _ready_presentations_queryset(include_blank_ids=True)
@@ -6559,11 +6546,7 @@ def _build_scoresheet_presentation_meta_payload(selected_date=''):
         key=lambda item: _parse_presentation_name_date(item.get('name')) or datetime.date.min,
     )
     return {
-        'selected_presentation': (
-            MergedPresentationSerializer(selected_presentation).data
-            if selected_presentation is not None
-            else None
-        ),
+        'selected_presentation': presentation_data,
         'crown_history': presentation_history,
     }
 
@@ -8371,6 +8354,7 @@ def create_round(request, date, number):
             date=selected_date,
             round_number=number,
             title=f"Round {number}",
+            max_score=10,
         )
         _schedule_scoresheet_broadcast({
             'action': 'update',

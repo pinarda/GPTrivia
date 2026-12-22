@@ -42,12 +42,13 @@ import {
   shouldIgnoreScoresheetMessage,
 } from './sync';
 import {
-  clearCreatorScoreForRound,
+  getRoundMedian,
+  playerMatchesAnyCreator,
   comparePlayersForDisplay,
   getDisplayedCreatorBonus,
   getDisplayedFinalTotal,
   getDisplayedJokerBonus,
-  getHighestScoringRoundTitles,
+  getHighestScoringRoundIds,
   getRoundScoreForDisplay,
   isMedianScoreAssigned,
 } from './scoreTotals';
@@ -62,8 +63,8 @@ import {
 } from './crown';
 import { DEFAULT_VISIBLE_PLAYERS } from './defaultPlayers';
 import {
-  resolveJokerRoundIndices,
-  resolveMedianScoreAssignments,
+  getRoundLabels,
+  resolveRoundSelections,
   resolvePresentationPlayers,
   resolveScoresheetDate,
 } from './presentationData';
@@ -83,10 +84,8 @@ import {
     applyCooperativeScoreEntry,
     extractPlayersFromRounds,
     getDisplayNameForPlayerField,
-    getMergedRoundScoreMap,
-    getRoundExtraScores,
+    setRoundCreator,
     getPlayerColor,
-    getPlayerStorageKey,
     getPlayerFieldForName as getScoreFieldForName,
     removePlayerFromRound,
 } from './playerScores';
@@ -1314,14 +1313,12 @@ const PlayerTable = () => {
 
     const [rounds, setRounds] = useState([]);
     const [players, setPlayers] = useState(defaultPlayers);
-    const [selectedRounds, setSelectedRounds] = useState(
-        players.reduce((acc, curr) => ({...acc, [curr]: ''}), {})
-    );
-    const [roundCreators, setRoundCreators] = useState({});
-    const [secondaryRoundCreators, setSecondaryRoundCreators] = useState({});
-    const [scores, setScores] = useState({});
-    const [medianScores, setMedianScores] = useState([]);
+    const [selectedRounds, setSelectedRounds] = useState({});
     const [medianScoreAssignments, setMedianScoreAssignments] = useState({});
+    const roundLabels = useMemo(() => getRoundLabels(rounds), [rounds]);
+    const medianScores = useMemo(() => Object.fromEntries(
+      rounds.map(round => [round.id, getRoundMedian(round, medianScoreAssignments)]),
+    ), [rounds, medianScoreAssignments]);
     const [isSortAscending, setIsSortAscending] = useState(false);
     const [dates, setDates] = useState([]);
     const sortedDates = useMemo(() => {
@@ -1337,26 +1334,19 @@ const PlayerTable = () => {
       return /^\d{4}-\d{2}-\d{2}$/.test(dateParam) ? dateParam : '';
     }, []);
     const [selectedDate, setSelectedDate] = useState('');
-    const [loadedRoundsDate, setLoadedRoundsDate] = useState('');
     const [textColor] = useState('black');
-    const [isDatesInitialized, setIsDatesInitialized] = useState(false);
     const [newPlayerName, setNewPlayerName] = useState('');
-    const [cooperativeStatus, setCooperativeStatus] = useState({});
     const [majorCategories, setMajorCategories] = useState([]);
-    const [selectedMajorCategories, setSelectedMajorCategories] = useState('');
     const [minor1Categories, setMinor1Categories] = useState([]);
-    const [selectedMinor1Categories, setSelectedMinor1Categories] = useState('');
     const [minor2Categories, setMinor2Categories] = useState([]);
-    const [selectedMinor2Categories, setSelectedMinor2Categories] = useState('');
     const [isBottomRowVisible, setIsBottomRowVisible] = useState(false);
-    const [isReplay, setIsReplay] = useState(false);
-    const [maxScores, setMaxScores] = useState({});
     const [allPlayers, setAllPlayers] = useState([]);
     const [isSaved, setIsSaved] = useState(true);
     const [presID, setPresID] = useState(0);
-    const [tempTitles, setTempTitles] = useState([]);
-    const [tempLinks, setTempLinks] = useState([]);
-    const [selectedColumnIndex, setSelectedColumnIndex] = useState(1);
+    const [tempTitles, setTempTitles] = useState({});
+    const [tempLinks, setTempLinks] = useState({});
+    const [selectedRoundId, setSelectedRoundId] = useState(null);
+    const visibleRoundId = roundLabels.has(selectedRoundId) ? selectedRoundId : null;
     const [updateFlag, setUpdateFlag] = useState(0); // Update flag
     const [saveRequestCount, setSaveRequestCount] = useState(0);
     const [openDatePicker, setOpenDatePicker] = useState(false);
@@ -1381,7 +1371,7 @@ const PlayerTable = () => {
       mouseY: null,
       playerField: '',
       playerDisplayName: '',
-      roundTitle: '',
+      roundId: null,
       secondaryJokerMode: false,
     });
     const [jokerRouletteHighlights, setJokerRouletteHighlights] = useState({});
@@ -1449,13 +1439,8 @@ const PlayerTable = () => {
     const saveQueuedRef = useRef(false);
     const refreshQueuedRef = useRef(false);
     const latestStateRef = useRef(null);
-    const presentationHydrationKeyRef = useRef('');
-    const prevUpdateFlagRef = useRef(0);
     const lastHydratedRoundsDateRef = useRef('');
     const roundsRef = useRef(rounds);
-    const defaultPlayersRef = useRef(defaultPlayers);
-    const tempTitlesLengthRef = useRef(tempTitles.length);
-    const tempLinksLengthRef = useRef(tempLinks.length);
     const isVisible = usePageVisibility();
     const websocketUrl =
       typeof window !== 'undefined' && window.location?.host
@@ -1465,18 +1450,6 @@ const PlayerTable = () => {
     useEffect(() => {
       roundsRef.current = rounds;
     }, [rounds]);
-
-    useEffect(() => {
-      defaultPlayersRef.current = defaultPlayers;
-    }, [defaultPlayers]);
-
-    useEffect(() => {
-      tempTitlesLengthRef.current = tempTitles.length;
-    }, [tempTitles.length]);
-
-    useEffect(() => {
-      tempLinksLengthRef.current = tempLinks.length;
-    }, [tempLinks.length]);
 
     const markDirty = useCallback(() => {
       isSavedRef.current = false;
@@ -1496,58 +1469,10 @@ const PlayerTable = () => {
 
     const getNormalizedCreatorName = useCallback((name) => transformName(name || ''), [transformName]);
 
-    const getRoundCreatorPair = useCallback((roundTitle, roundOverride = null) => {
-      const round = roundOverride || rounds.find(candidate => candidate.title === roundTitle);
-      return [
-        roundCreators[roundTitle] || round?.creator || '',
-        secondaryRoundCreators[roundTitle] || round?.secondary_creator || '',
-      ].map(getNormalizedCreatorName);
-    }, [getNormalizedCreatorName, roundCreators, rounds, secondaryRoundCreators]);
-
-    const getRoundCreatorDisplayNames = useCallback((roundTitle, roundOverride = null) => {
-      return getRoundCreatorPair(roundTitle, roundOverride).filter(Boolean);
-    }, [getRoundCreatorPair]);
-
-    const roundIncludesCreator = useCallback((roundTitle, playerDisplayName, roundOverride = null) => {
-      return getRoundCreatorDisplayNames(roundTitle, roundOverride).includes(playerDisplayName);
-    }, [getRoundCreatorDisplayNames]);
-
-    const normalizeSelectedJokerSelection = useCallback((selection) => {
-      if (Array.isArray(selection)) {
-        return [...new Set(selection.filter(title => title && title !== 'Select'))].slice(0, 2);
-      }
-      if (selection && selection !== 'Select') {
-        return [selection];
-      }
-      return [];
-    }, []);
-
-    const buildStoredJokerSelection = useCallback((roundTitles) => {
-      const normalizedTitles = normalizeSelectedJokerSelection(roundTitles);
-      if (!normalizedTitles.length) {
-        return 'Select';
-      }
-      return normalizedTitles.length === 1 ? normalizedTitles[0] : normalizedTitles;
-    }, [normalizeSelectedJokerSelection]);
-
-    const getSelectedJokerRoundsForPlayer = useCallback((playerField) => {
-      return normalizeSelectedJokerSelection(selectedRounds[playerField]);
-    }, [normalizeSelectedJokerSelection, selectedRounds]);
-
-    const getPrimaryJokerRoundForPlayer = useCallback((playerField) => {
-      return getSelectedJokerRoundsForPlayer(playerField)[0] || 'Select';
-    }, [getSelectedJokerRoundsForPlayer]);
-
-    const getDisplayedJokerSelectionLabel = useCallback((playerField) => {
-      const selectedTitles = getSelectedJokerRoundsForPlayer(playerField);
-      if (!selectedTitles.length) {
-        return '- Select -';
-      }
-      if (selectedTitles.length === 1) {
-        return selectedTitles[0];
-      }
-      return `${selectedTitles[0]} + ${selectedTitles[1]}`;
-    }, [getSelectedJokerRoundsForPlayer]);
+    const getDisplayedJokerSelectionLabel = (playerField) => {
+      const ids = selectedRounds[playerField] || [];
+      return ids.map(id => roundLabels.get(id)).join(' + ') || '- Select -';
+    };
 
     const clearJokerRouletteForPlayer = useCallback((player) => {
       const playerTimeouts = jokerRouletteTimeoutsRef.current[player] || [];
@@ -1593,14 +1518,13 @@ const PlayerTable = () => {
         playerB,
         players,
         rounds,
-        scores,
         selectedRounds,
         medianScores,
         medianScoreAssignments,
         tiebreakWinner,
         isSortAscending,
       })),
-      [players, rounds, scores, selectedRounds, medianScores, medianScoreAssignments, tiebreakWinner, isSortAscending],
+      [players, rounds, selectedRounds, medianScores, medianScoreAssignments, tiebreakWinner, isSortAscending],
     );
 
     const crownedPlayer = useMemo(() => {
@@ -1675,363 +1599,78 @@ const PlayerTable = () => {
     }, []);
 
     useEffect(() => {
-      let isCancelled = false;
       const controller = new AbortController();
-      const params = new URLSearchParams();
-      const requestedScoresheetDate = selectedDate || requestedDate;
-      if (requestedScoresheetDate) {
-        params.set('date', requestedScoresheetDate);
-      }
-
-      fetch(`${scoresheetBootstrapUrl}${params.toString() ? `?${params.toString()}` : ''}`, {
-            headers: getApiHeaders(),
-            credentials: 'same-origin',
-            signal: controller.signal,
-        })
-        .then(response => {
-          console.log('Initial response: ', response);
-          if (!response.ok) {
-            throw new Error("HTTP error " + response.status);
-          }
-          return response.json();
-        })
-        .then(payload => {
-            if (isCancelled) {
-                return;
-            }
-            const bootstrapRounds = Array.isArray(payload.rounds) ? payload.rounds : [];
-            const uniqueDates = Array.isArray(payload.dates) ? payload.dates : [];
-            setAllPlayers(Array.isArray(payload.creator_options) ? payload.creator_options : []);
-            setMajorCategories(Array.isArray(payload.major_categories) ? payload.major_categories : []);
-            setMinor1Categories(Array.isArray(payload.minor_categories) ? payload.minor_categories : []);
-            setMinor2Categories(Array.isArray(payload.minor_categories) ? payload.minor_categories : []);
-            setDates(prevDates => {
-                if (
-                    prevDates.length === uniqueDates.length &&
-                    prevDates.every((value, index) => value === uniqueDates[index])
-                ) {
-                    return prevDates;
-                }
-                return uniqueDates;
-            });
-
-            const effectiveSelectedDate = payload.selected_date || resolveScoresheetDate(selectedDate, requestedDate, uniqueDates);
-            if (!effectiveSelectedDate) {
-                setRounds([]);
-                setPlayers(defaultPlayers);
-                setLoadedRoundsDate('');
-                return;
-            }
-
-            const isRefreshingLoadedDate =
-              lastHydratedRoundsDateRef.current === effectiveSelectedDate;
-            if (
-              isRefreshingLoadedDate
-              && (!isSavedRef.current || saveInFlightRef.current)
-            ) {
-              refreshQueuedRef.current = true;
-              console.info('[Scoresheet] Deferring in-flight server response until the local save completes');
-              return;
-            }
-
-            if (selectedDate !== effectiveSelectedDate) {
-                setSelectedDate(effectiveSelectedDate);
-            }
-
-            const nextRoundSnapshot = {};
-            bootstrapRounds.forEach(round => {
-              nextRoundSnapshot[round.id] = makeRoundSnapshot(round);
-            });
-            serverRoundSnapshotRef.current = nextRoundSnapshot;
-            setRounds(bootstrapRounds);
-            setLoadedRoundsDate(effectiveSelectedDate);
-
-            if (
-                prevUpdateFlagRef.current !== updateFlag ||
-                lastHydratedRoundsDateRef.current !== effectiveSelectedDate ||
-                tempTitlesLengthRef.current === 0
-            ) {
-                setTempTitles(bootstrapRounds.map(round => round.title));
-            }
-
-            if (
-                prevUpdateFlagRef.current !== updateFlag ||
-                lastHydratedRoundsDateRef.current !== effectiveSelectedDate ||
-                tempLinksLengthRef.current === 0
-            ) {
-                setTempLinks(bootstrapRounds.map(round => round.link));
-            }
-
-            prevUpdateFlagRef.current = updateFlag;
-            lastHydratedRoundsDateRef.current = effectiveSelectedDate;
-
-
-          let initialCooperativeStatus = {};
-            bootstrapRounds.forEach(round => {
-              initialCooperativeStatus[round.title] = round.cooperative || false;
-            });
-            setCooperativeStatus(initialCooperativeStatus);
-
-            let initialReplayStatus = {};
-            bootstrapRounds.forEach(round => {
-                initialReplayStatus[round.title] = round.replay || false;
-            });
-            setIsReplay(initialReplayStatus);
-
-            // also set the initial Major Categories
-            let initialMajorCategories = {};
-            bootstrapRounds.forEach(round => {
-                initialMajorCategories[round.title] = round.major_category || '';
-            });
-            setSelectedMajorCategories(initialMajorCategories);
-
-            // also set the initial Minor Categories
-            let initialMinor1Categories = {};
-            bootstrapRounds.forEach(round => {
-                initialMinor1Categories[round.title] = round.minor_category1 || '';
-            });
-            setSelectedMinor1Categories(initialMinor1Categories);
-
-            // also set the initial Minor Categories
-            let initialMinor2Categories = {};
-            bootstrapRounds.forEach(round => {
-                initialMinor2Categories[round.title] = round.minor_category2 || '';
-            });
-            setSelectedMinor2Categories(initialMinor2Categories);
-
-            // also set the initial Max Scores
-            let initialMaxScores = {};
-            bootstrapRounds.forEach(round => {
-                initialMaxScores[round.title] = round.max_score || 10;
-            });
-            setMaxScores(initialMaxScores);
-
-          let roundCreators = {};
-          let secondaryCreators = {};
-          for (let round of bootstrapRounds) {
-            roundCreators[round.title] = round.creator;
-            secondaryCreators[round.title] = round.secondary_creator || '';
-          }
-          roundCreators = Object.keys(roundCreators).reduce((acc, key) => {
-            acc[key] = getNormalizedCreatorName(roundCreators[key]);
-            return acc;
-          }, {});
-          secondaryCreators = Object.keys(secondaryCreators).reduce((acc, key) => {
-            acc[key] = getNormalizedCreatorName(secondaryCreators[key]);
-            return acc;
-          }, {});
-          setRoundCreators(roundCreators);
-          setSecondaryRoundCreators(secondaryCreators);
-
-          // start by setting the playerNames to the default players
-            let playerNames = [...defaultPlayers, ...extractPlayersFromRounds(bootstrapRounds)];
-
-          // Get unique player names
-          playerNames = [...new Set(playerNames)];
-          // setPlayers(playerNames);
-
-          const initialScores = {};
-          playerNames.forEach(player => {
-            initialScores[player] = {};
-            bootstrapRounds.forEach(round => {
-              initialScores[player][round.title] = getMergedRoundScoreMap(round)[player] ?? null;
-            });
-          });
-          setScores(initialScores);
-        })
-        .catch(function(error) {
-            if (isCancelled || error?.name === 'AbortError') {
-                return;
-            }
-            //setErrorMessage("Failed to fetch rounds");
+      const requested = selectedDate || requestedDate;
+      const load = async endpoint => {
+        const response = await fetch(endpoint, {
+          headers: getApiHeaders(),
+          credentials: 'same-origin',
+          signal: controller.signal,
         });
+        if (!response.ok) throw new Error(`HTTP error ${response.status}`);
+        return response.json();
+      };
 
-        return () => {
-            isCancelled = true;
-            controller.abort();
-        };
-    }, [defaultPlayers, getApiHeaders, getNormalizedCreatorName, requestedDate, scoresheetBootstrapUrl, selectedDate, updateFlag]);
+      const loadSheet = async () => {
+        const query = requested ? `?date=${encodeURIComponent(requested)}` : '';
+        // Resolve saved selections against the rounds from this refresh, not the previous render.
+        const [payload, meta] = await Promise.all([
+          load(scoresheetBootstrapUrl + query),
+          requested ? load(scoresheetPresentationMetaUrl + query) : null,
+        ]);
+        if (controller.signal.aborted) return;
 
-    useEffect(() => {
-        if (!selectedDate || loadedRoundsDate !== selectedDate) {
-            return undefined;
+        const dates = payload.dates || [];
+        const date = payload.selected_date || resolveScoresheetDate(selectedDate, requestedDate, dates);
+        setDates(dates);
+        setAllPlayers(payload.creator_options || []);
+        setMajorCategories(payload.major_categories || []);
+        setMinor1Categories(payload.minor_categories || []);
+        setMinor2Categories(payload.minor_categories || []);
+        if (date !== selectedDate) {
+          setSelectedDate(date);
+          return;
+        }
+        if (!date) return;
+        if (lastHydratedRoundsDateRef.current === date && (!isSavedRef.current || saveInFlightRef.current)) {
+          refreshQueuedRef.current = true;
+          return;
         }
 
-        const hydrationKey = `${selectedDate}:${updateFlag}`;
-        const shouldHydrateFromServer =
-          isSavedRef.current || presentationHydrationKeyRef.current !== hydrationKey;
+        const nextRounds = payload.rounds || [];
+        const presentation = meta?.selected_presentation;
+        const snapshot = makePresentationSnapshot(presentation);
+        const crownHistory = meta?.crown_history || [];
+        serverRoundSnapshotRef.current = Object.fromEntries(
+          nextRounds.map(round => [round.id, makeRoundSnapshot(round)]),
+        );
+        serverPresentationSnapshotRef.current = snapshot;
+        lastHydratedRoundsDateRef.current = date;
 
-        if (!shouldHydrateFromServer) {
-            return undefined;
-        }
+        setRounds(nextRounds);
+        setPlayers([...new Set([
+          ...resolvePresentationPlayers(snapshot.player_list, defaultPlayers),
+          ...extractPlayersFromRounds(nextRounds),
+        ])]);
+        setSelectedRounds(resolveRoundSelections(snapshot.joker_round_indices, nextRounds, 2));
+        setMedianScoreAssignments(resolveRoundSelections(snapshot.median_score_assignments, nextRounds));
+        setPresID(presentation?.presentation_id || 0);
+        setPresentations(crownHistory);
+        setHost(snapshot.host || defaultHost);
+        setScorekeeper(snapshot.scorekeeper || defaultHost);
+        setTiebreakWinner(snapshot.tiebreak_winner);
+        setCrownedWinner(snapshot.crowned_winner);
+        setInheritedCrownedWinner(getInheritedCrownedWinner(crownHistory, date));
+        setNotes(snapshot.notes);
+        setStylePoints(getNormalizedStylePoints(snapshot.style_points));
+      };
 
-        let isCancelled = false;
-
-        const params = new URLSearchParams();
-        params.set('date', selectedDate);
-
-        fetch(`${scoresheetPresentationMetaUrl}?${params.toString()}`, {
-            headers: getApiHeaders(),
-            credentials: 'same-origin',
-        })
-        .then(response => {
-          console.log('Initial response: ', response);
-          if (!response.ok) {
-            throw new Error("HTTP error " + response.status);
-          }
-          return response.json();
-        })
-        .then(payload => {
-            if (isCancelled) {
-                return;
-            }
-            if (!isSavedRef.current && presentationHydrationKeyRef.current === hydrationKey) {
-                return;
-            }
-
-            presentationHydrationKeyRef.current = hydrationKey;
-            const crownHistory = Array.isArray(payload.crown_history) ? payload.crown_history : [];
-            setPresentations(crownHistory);
-            const selectedPresentation = payload.selected_presentation || null;
-            serverPresentationSnapshotRef.current = makePresentationSnapshot(selectedPresentation);
-
-            let plist = null;
-            if(selectedPresentation) {
-                plist = selectedPresentation.player_list;
-            }
-            const resolvedPlayers = [...new Set([
-                ...resolvePresentationPlayers(plist, defaultPlayersRef.current),
-                ...extractPlayersFromRounds(roundsRef.current),
-            ])];
-            setPlayers(resolvedPlayers);
-
-
-            if(selectedPresentation) {
-                const jokerRoundIndices = resolveJokerRoundIndices(selectedPresentation.joker_round_indices);
-                const storedMedianAssignments = resolveMedianScoreAssignments(
-                  selectedPresentation.median_score_assignments,
-                );
-                // const jokerRoundIndices = selectedPresentation.joker_round_indices;
-                const ID = selectedPresentation.presentation_id;
-
-                setPresID(ID);
-
-                setPresID(ID);
-
-                // hydrate meta
-                setHost(selectedPresentation.host || defaultHost);
-                setScorekeeper(selectedPresentation.scorekeeper || defaultHost);
-                setTiebreakWinner(selectedPresentation.tiebreak_winner || '');
-                setCrownedWinner(selectedPresentation.crowned_winner || '');
-                setInheritedCrownedWinner(getInheritedCrownedWinner(crownHistory, selectedDate));
-                setNotes(selectedPresentation.notes || '');
-
-                // style_points may arrive as object or stringified JSON
-                let sp = selectedPresentation.style_points;
-                try {
-                  if (typeof sp === 'string' && sp.trim()) sp = JSON.parse(sp.replace(/'/g,'"'));
-                } catch(e){ sp = {}; }
-                setStylePoints(getNormalizedStylePoints(sp || {}));
-
-
-                const initialSelectedRoundsWithPrefix = resolvedPlayers.reduce((acc, playerField) => {
-                    const playerKey = getPlayerStorageKey(playerField);
-                    if (playerKey && jokerRoundIndices[playerKey]) {
-                        acc[playerField] = jokerRoundIndices[playerKey];
-                    }
-                    return acc;
-                }, {});
-
-                setSelectedRounds(initialSelectedRoundsWithPrefix);
-                setMedianScoreAssignments(resolvedPlayers.reduce((acc, playerField) => {
-                    const playerKey = getPlayerStorageKey(playerField);
-                    const assignedRounds = playerKey ? storedMedianAssignments[playerKey] : null;
-                    if (assignedRounds) {
-                        acc[playerField] = Array.isArray(assignedRounds)
-                          ? [...new Set(assignedRounds.filter(Boolean))]
-                          : [assignedRounds];
-                    }
-                    return acc;
-                }, {}));
-            } else {
-                console.log("No presentation found for date: ", selectedDate);
-                setHost(defaultHost);
-                setScorekeeper(defaultHost);
-                setTiebreakWinner('');
-                setCrownedWinner('');
-                setInheritedCrownedWinner(getInheritedCrownedWinner(crownHistory, selectedDate));
-                setNotes('');
-                setStylePoints({});
-                setSelectedRounds(resolvedPlayers.reduce((acc, curr) => ({...acc, [curr]: "Select"}), {}));
-                setMedianScoreAssignments({});
-                setPresID(0);
-            }
-        })
-        .catch(error => {
-            if (isCancelled) {
-                return;
-            }
-            console.error('Error fetching presentations:', error);
-        });
-
-        return () => {
-            isCancelled = true;
-        };
-    }, [defaultHost, getApiHeaders, loadedRoundsDate, scoresheetPresentationMetaUrl, selectedDate, updateFlag]);
-
-    useEffect(() => {
-      if (players.length > 0 && rounds.length > 0) {
-
-        // Compute median scores
-        const medianScores = rounds.map(round => {
-            const creatorFields = new Set(
-              getRoundCreatorDisplayNames(round.title, round)
-                .map(creatorName => getScoreFieldForName(creatorName))
-                .filter(scoreField => players.includes(scoreField))
-            );
-            const medianAssignedFields = new Set(
-              players.filter(playerField => (
-                isMedianScoreAssigned(medianScoreAssignments, playerField, round.title)
-              )),
-            );
-            const scores = Object.entries(getMergedRoundScoreMap(round))
-              .filter(([scoreKey, scoreValue]) => (
-                !creatorFields.has(scoreKey) &&
-                !medianAssignedFields.has(scoreKey) &&
-                typeof scoreValue === 'number'
-              ))
-              .map(([, scoreValue]) => scoreValue);
-
-            if (!scores.length) {
-              return null;
-            }
-
-            scores.sort((a, b) => a - b);
-
-            let median;
-            if (scores.length % 2 === 0) { // even length
-              median = (scores[scores.length / 2 - 1] + scores[scores.length / 2]) / 2;
-            } else { // odd length
-              median = scores[Math.floor(scores.length / 2)];
-            }
-
-            return median;
-        });
-        setMedianScores(medianScores);
-      }
-    }, [getRoundCreatorDisplayNames, medianScoreAssignments, players, rounds]);
-
-    useEffect(() => {
-        console.log('sortedDates:', sortedDates);
-
-      if (dates.length > 0 && !isDatesInitialized) {
-        const initialDate = requestedDate && sortedDates.includes(requestedDate)
-          ? requestedDate
-          : sortedDates[0];
-        setSelectedDate(initialDate);
-        setIsDatesInitialized(true);
-      }
-    }, [dates, isDatesInitialized, requestedDate, sortedDates]);
+      loadSheet().catch(error => {
+        if (!controller.signal.aborted) console.error('Error fetching scoresheet:', error);
+      });
+      return () => controller.abort();
+    }, [defaultHost, defaultPlayers, getApiHeaders, requestedDate, scoresheetBootstrapUrl,
+      scoresheetPresentationMetaUrl, selectedDate, updateFlag]);
 
     useEffect(() => {
        isSavedRef.current = isSaved;
@@ -2055,9 +1694,6 @@ const PlayerTable = () => {
         rounds,
         selectedRounds,
         medianScoreAssignments,
-        roundCreators,
-        secondaryRoundCreators,
-        scores,
         players,
         host,
         scorekeeper,
@@ -2065,33 +1701,18 @@ const PlayerTable = () => {
         crownedWinner,
         notes,
         stylePoints,
-        selectedMajorCategories,
-        selectedMinor1Categories,
-        selectedMinor2Categories,
-        cooperativeStatus,
-        isReplay,
-        maxScores,
         selectedDate,
         presID,
       };
     }, [
-      cooperativeStatus,
       host,
-      isReplay,
-      maxScores,
       medianScoreAssignments,
       notes,
       players,
       presID,
-      roundCreators,
-      secondaryRoundCreators,
       rounds,
       scorekeeper,
-      scores,
       selectedDate,
-      selectedMajorCategories,
-      selectedMinor1Categories,
-      selectedMinor2Categories,
       selectedRounds,
       stylePoints,
       tiebreakWinner,
@@ -2338,56 +1959,30 @@ const PlayerTable = () => {
       };
     }, [isVisible, requestScoresheetRefresh, websocketUrl]);
 
-    const handleScoreChange = (event, player, roundTitle, round) => {
-        const confirmChange = confirmPastChange()
-        if (!confirmChange) return;
-
-        const inputValue = event.target.innerText;
-        let newScore;
-
-        // Check if input is an empty string
-        if (inputValue.trim() === '') {
-            newScore = null;  // You can also use null or undefined, depending on your preference
-        } else {
-            newScore = parseFloat(inputValue);
-        }
-
-        if (!isNaN(newScore)) {
-            const updatedRounds = [...rounds];
-            const roundIndex = updatedRounds.findIndex(r => r.id === round.id);
-            if (roundIndex !== -1) {
-                const originalRound = updatedRounds[roundIndex];
-                const updatedRound = applyCooperativeScoreEntry({
-                    round: originalRound,
-                    playerField: player,
-                    newScore,
-                    players,
-                    creatorNames: getRoundCreatorDisplayNames(roundTitle, round),
-                    isCooperative: Boolean(cooperativeStatus[roundTitle]),
-                });
-                const originalScoreMap = getMergedRoundScoreMap(originalRound);
-                const updatedScoreMap = getMergedRoundScoreMap(updatedRound);
-                updatedRounds[roundIndex] = updatedRound;
-                setRounds(updatedRounds);
-
-                setScores(prevScores => {
-                    const nextScores = { ...prevScores };
-                    Object.entries(updatedScoreMap).forEach(([playerField, scoreValue]) => {
-                        if (originalScoreMap[playerField] === scoreValue) {
-                            return;
-                        }
-                        nextScores[playerField] = {
-                            ...(nextScores[playerField] || {}),
-                            [roundTitle]: scoreValue,
-                        };
-                    });
-                    return nextScores;
-                });
-            }
-        }
-        markDirty();
+    const updateRound = (roundId, update) => {
+      setRounds(current => current.map(round => round.id === roundId ? update(round) : round));
+      markDirty();
     };
 
+    const handleRoundFieldChange = (roundId, field, value) => {
+      updateRound(roundId, round => ({ ...round, [field]: value }));
+    };
+
+    const handleScoreChange = (event, player, roundId) => {
+      if (!confirmPastChange()) return;
+      const value = event.currentTarget.innerText.trim();
+      const newScore = value === '' ? null : parseFloat(value);
+      if (Number.isNaN(newScore)) return;
+
+      updateRound(roundId, round => applyCooperativeScoreEntry({
+        round,
+        playerField: player,
+        newScore,
+        players,
+        creatorNames: [round.creator, round.secondary_creator],
+        isCooperative: round.cooperative,
+      }));
+    };
 
     const handleRemovePlayer = (playerToRemove) => {
         const confirmChange = confirmPastChange()
@@ -2403,11 +1998,6 @@ const PlayerTable = () => {
 
       setPlayers(prevPlayers => prevPlayers.filter(player => player !== playerToRemove));
       setRounds(prevRounds => prevRounds.map(round => removePlayerFromRound(round, playerToRemove)));
-      setScores(prevScores => {
-        const nextScores = { ...prevScores };
-        delete nextScores[playerToRemove];
-        return nextScores;
-      });
       setSelectedRounds(prevSelectedRounds => {
         const nextSelectedRounds = { ...prevSelectedRounds };
         delete nextSelectedRounds[playerToRemove];
@@ -2441,57 +2031,17 @@ const PlayerTable = () => {
 
         if (nextDate !== selectedDate) {
             clearAllJokerRoulette();
-            setLoadedRoundsDate('');
-            // check if the eventOrDate.target.value exists in the sorted dates array
-            // and if it doesn't run:
-            //  setSelectedDate(todayStr);
-            //  setTempTitles([]);
-            //  setPresID(0);
-
-            if (!sortedDates.includes(nextDate)) {
-                // setDates(prevDates => [...prevDates, eventOrDate.target.value]);
-                setSelectedDate(nextDate);
-                setRounds([]);
-                setTempTitles([]);
-                setTempLinks([]);
-                setPresID(0);
-                return;
-            }
-
+            lastHydratedRoundsDateRef.current = '';
             setSelectedDate(nextDate);
             setRounds([]);
-            setTempTitles([]);
-            setTempLinks([]);
+            setTempTitles({});
+            setTempLinks({});
+            setSelectedRoundId(null);
+            setSelectedRounds({});
+            setMedianScoreAssignments({});
+            setPresID(0);
         }
-
-        // else {
-        //     // if the currently selected date is already today, don't do anything
-        //     let currentDateString = selectedDate;
-        //     let currentDate = new Date(currentDateString);
-        //     // log the date string
-        //     console.log('currentDateString:', currentDateString);
-        //     const today = new Date();
-        //     const dateString = today.toLocaleDateString('en-CA', { timeZone: 'America/Los_Angeles' });
-        //
-        //     // Splitting the dateString into year, month, and day
-        //     // log the date string
-        //     console.log('dateString:', dateString);
-        //     const parts = dateString.split('-');
-        //     const year = parts[0];
-        //     const month = parts[1].padStart(2, '0'); // Ensuring two digits
-        //     const day = parts[2].padStart(2, '0');   // Ensuring two digits
-        //
-        //     const todayStr = `${year}-${month}-${day}`;
-        //
-        //     if (currentDate.getFullYear() === parseInt(year) && currentDate.getMonth() + 1 === parseInt(month) && currentDate.getDate() === parseInt(day)) {
-        //         return;
-        //     }
-        //     setDates(prevDates => [...prevDates, todayStr]);
-        //         setSelectedDate(todayStr);
-        //         setTempTitles([]);
-        //         setPresID(0);
-        // }
-    }
+    };
 
     const confirmPastChange = () => {
         let currentDateString = selectedDate;
@@ -2519,74 +2069,15 @@ const PlayerTable = () => {
         return confirmChange;
     }
 
-    const handleRoundTitleChange = (index, newTitle) => {
-        const confirmChange = confirmPastChange()
-        if (!confirmChange) return;
-
-      const oldTitle = rounds[index].title;
-
-
-
-          setRounds((prevRounds) =>
-              prevRounds.map((round, roundIndex) => {
-                  if (roundIndex === index) {
-                      return {...round, title: newTitle};
-                  }
-                  return round;
-              })
-          );
-
-
-          setScores((prevScores) => {
-              const newScores = {...prevScores};
-              for (let player in newScores) {
-                  if (newScores[player][oldTitle] !== undefined) {
-                      newScores[player][newTitle] = newScores[player][oldTitle];
-                      if (newTitle !== oldTitle) {
-                          delete newScores[player][oldTitle];
-                      }
-                  }
-              }
-              return newScores;
-          });
-
-          // Adjust the round creator and joker selections (if they are stored in separate state variables)
-          setRoundCreators((prevRoundCreators) => {
-              const newRoundCreators = {...prevRoundCreators};
-              if (newRoundCreators[oldTitle] !== undefined) {
-                  newRoundCreators[newTitle] = newRoundCreators[oldTitle];
-                  // make sure not to delete the creator if it's the same as the new title
-                    if (newTitle !== oldTitle) {
-                        delete newRoundCreators[oldTitle];
-                    }
-
-              }
-              return newRoundCreators;
-          });
-
-          setSelectedRounds((prevSelectedRounds) => {
-              const newSelectedRounds = {...prevSelectedRounds};
-              for (let player in newSelectedRounds) {
-                  const updatedSelection = normalizeSelectedJokerSelection(newSelectedRounds[player]).map(title => (
-                    title === oldTitle ? newTitle : title
-                  ));
-                  newSelectedRounds[player] = buildStoredJokerSelection(updatedSelection);
-              }
-
-              return newSelectedRounds;
-          });
-
-          setMedianScoreAssignments((prevAssignments) => {
-              const nextAssignments = {};
-              Object.entries(prevAssignments).forEach(([playerField, assignedRounds]) => {
-                  nextAssignments[playerField] = (assignedRounds || []).map(title => (
-                    title === oldTitle ? newTitle : title
-                  ));
-              });
-              return nextAssignments;
-          });
-
-      markDirty();
+    const commitRoundDraft = (round, field, value, setDrafts) => {
+      setDrafts(current => {
+        const next = { ...current };
+        delete next[round.id];
+        return next;
+      });
+      if (value !== round[field] && confirmPastChange()) {
+        handleRoundFieldChange(round.id, field, value);
+      }
     };
 
     const focusNewPlayerInput = () => {
@@ -2600,15 +2091,15 @@ const PlayerTable = () => {
         return;
       }
 
-      const roundTitles = rounds.map(round => round.title);
-      const finalIndex = pickJokerRouletteIndex(roundTitles);
+      const roundIds = rounds.map(round => round.id);
+      const finalIndex = pickJokerRouletteIndex(roundIds);
 
       if (finalIndex == null) {
         return;
       }
 
       const sequence = buildJokerRouletteSequence(
-        roundTitles,
+        roundIds,
         finalIndex,
         {
           minDelay: 35,
@@ -2616,9 +2107,8 @@ const PlayerTable = () => {
           easingPower: 1.75,
           fastDurationMs: 500,
           slowdownCycles: 3,
-          holdLongerForTitles: getHighestScoringRoundTitles(
+          holdLongerForRoundIds: getHighestScoringRoundIds(
             rounds,
-            scores,
             player,
             medianScores,
             medianScoreAssignments,
@@ -2635,33 +2125,37 @@ const PlayerTable = () => {
       }));
 
       let elapsedDelay = 0;
-      const timeoutIds = sequence.map(({ title, delay }) => {
+      const timeoutIds = sequence.map(({ roundId, delay }) => {
         elapsedDelay += delay;
         return window.setTimeout(() => {
           setJokerRouletteHighlights(prevState => ({
             ...prevState,
-            [player]: title,
+            [player]: roundId,
           }));
         }, elapsedDelay);
       });
 
-      const finalTitle = roundTitles[finalIndex];
+      const finalRoundId = roundIds[finalIndex];
       const finalHoldBeforeFlashMs = 1000;
-      const finalFlashStates = [null, finalTitle, null, finalTitle];
+      const finalFlashStates = [null, finalRoundId, null, finalRoundId];
       const finalFlashStepMs = 250;
-      finalFlashStates.forEach((title, flashIndex) => {
+      finalFlashStates.forEach((roundId, flashIndex) => {
         timeoutIds.push(window.setTimeout(() => {
           setJokerRouletteHighlights(prevState => ({
             ...prevState,
-            [player]: title,
+            [player]: roundId,
           }));
         }, elapsedDelay + finalHoldBeforeFlashMs + (finalFlashStepMs * (flashIndex + 1))));
       });
 
       timeoutIds.push(window.setTimeout(() => {
+        if (!roundsRef.current.some(round => round.id === finalRoundId)) {
+          clearJokerRouletteForPlayer(player);
+          return;
+        }
         setSelectedRounds(prevState => ({
           ...prevState,
-          [player]: buildStoredJokerSelection([finalTitle]),
+          [player]: [finalRoundId],
         }));
         clearJokerRouletteForPlayer(player);
         markDirty();
@@ -2669,50 +2163,29 @@ const PlayerTable = () => {
 
       jokerRouletteTimeoutsRef.current[player] = timeoutIds;
     }, [
-      buildStoredJokerSelection,
       clearJokerRouletteForPlayer,
       markDirty,
       medianScoreAssignments,
       medianScores,
       rounds,
-      scores,
     ]);
 
-    const handleJokerSelectionChange = useCallback((player, nextValue, options = {}) => {
-      if (!options.skipConfirm && !confirmPastChange()) return;
-
+    const handleJokerSelectionChange = (player, nextValue, mode = 'primary') => {
+      if (!confirmPastChange()) return;
       if (nextValue === JOKER_RANDOMIZE_VALUE) {
         startJokerRoulette(player);
         return;
       }
-
       clearJokerRouletteForPlayer(player);
-      setSelectedRounds(prevState => {
-        const currentSelection = normalizeSelectedJokerSelection(prevState[player]);
-        let nextSelection;
-
-        if (options.clearRound) {
-          nextSelection = currentSelection.filter(title => title !== options.clearRound);
-        } else if (options.addSecondary) {
-          const withoutSelectedTitle = currentSelection.filter(title => title !== nextValue);
-          if (!nextValue || nextValue === 'Select') {
-            nextSelection = withoutSelectedTitle;
-          } else if (withoutSelectedTitle.length === 0) {
-            nextSelection = [nextValue];
-          } else {
-            nextSelection = [withoutSelectedTitle[0], nextValue];
-          }
-        } else {
-          nextSelection = nextValue && nextValue !== 'Select' ? [nextValue] : [];
-        }
-
-        return {
-          ...prevState,
-          [player]: buildStoredJokerSelection(nextSelection),
-        };
+      setSelectedRounds(prev => {
+        const remaining = (prev[player] || []).filter(id => id !== nextValue);
+        let next = nextValue === 'Select' ? [] : [nextValue];
+        if (mode === 'clear') next = remaining;
+        if (mode === 'secondary') next = [...remaining.slice(0, 1), nextValue];
+        return { ...prev, [player]: next };
       });
       markDirty();
-    }, [buildStoredJokerSelection, clearJokerRouletteForPlayer, markDirty, normalizeSelectedJokerSelection, startJokerRoulette]);
+    };
 
     const clearScoreCellLongPress = useCallback(() => {
       if (scoreCellLongPressTimeoutRef.current) {
@@ -2728,14 +2201,14 @@ const PlayerTable = () => {
         mouseY: null,
         playerField: '',
         playerDisplayName: '',
-        roundTitle: '',
+        roundId: null,
         secondaryJokerMode: false,
       });
     }, [clearScoreCellLongPress]);
 
-    const openScoreCellMenu = useCallback((clientX, clientY, playerField, roundTitle, options = {}) => {
+    const openScoreCellMenu = useCallback((clientX, clientY, playerField, roundId, options = {}) => {
       const playerDisplayName = getDisplayNameForPlayerField(playerField);
-      if (!playerDisplayName || !roundTitle) {
+      if (!playerDisplayName || !roundId) {
         return;
       }
 
@@ -2744,20 +2217,20 @@ const PlayerTable = () => {
         mouseY: clientY - 6,
         playerField,
         playerDisplayName,
-        roundTitle,
+        roundId,
         secondaryJokerMode: Boolean(options.secondaryJokerMode),
       });
     }, []);
 
-    const handleScoreCellContextMenu = useCallback((event, playerField, roundTitle) => {
+    const handleScoreCellContextMenu = useCallback((event, playerField, roundId) => {
       event.preventDefault();
       clearScoreCellLongPress();
-      openScoreCellMenu(event.clientX, event.clientY, playerField, roundTitle, {
+      openScoreCellMenu(event.clientX, event.clientY, playerField, roundId, {
         secondaryJokerMode: event.altKey,
       });
     }, [clearScoreCellLongPress, openScoreCellMenu]);
 
-    const handleScoreCellTouchStart = useCallback((event, playerField, roundTitle) => {
+    const handleScoreCellTouchStart = useCallback((event, playerField, roundId) => {
       clearScoreCellLongPress();
       const touch = event.touches?.[0];
       if (!touch) {
@@ -2766,7 +2239,7 @@ const PlayerTable = () => {
 
       const { clientX, clientY } = touch;
       scoreCellLongPressTimeoutRef.current = window.setTimeout(() => {
-        openScoreCellMenu(clientX, clientY, playerField, roundTitle);
+        openScoreCellMenu(clientX, clientY, playerField, roundId);
       }, 450);
     }, [clearScoreCellLongPress, openScoreCellMenu]);
 
@@ -2795,76 +2268,17 @@ const PlayerTable = () => {
       }
     };
 
-    const handleMajorCategoryChange = (roundTitle, newValue) => {
-      setSelectedMajorCategories(prevState => ({
-        ...prevState,
-        [roundTitle]: newValue,
-      }));
-      markDirty();
-    };
-
-    const handleMinor1CategoryChange = (roundTitle, newValue) => {
-        setSelectedMinor1Categories(prevState => ({
-            ...prevState,
-            [roundTitle]: newValue,
-        }));
-      markDirty();
-    };
-
-    const handleMinor2CategoryChange = (roundTitle, newValue) => {
-        setSelectedMinor2Categories(prevState => ({
-            ...prevState,
-            [roundTitle]: newValue,
-        }));
-      markDirty();
-    };
-
-    const handleLinkChange = (index, newLink) => {
-        // const confirmChange = confirmPastChange()
-        // if (!confirmChange) return;
-          setRounds((prevRounds) =>
-              prevRounds.map((round, roundIndex) => {
-                  if (roundIndex === index) {
-                      return {...round, link: newLink};
-                  }
-                  return round;
-              })
-          );
-        markDirty();
-    }
-
-    const handleCooperativeChange = (roundTitle, isChecked) => {
-        const confirmChange = confirmPastChange()
-        if (!confirmChange) return;
-      const nextCooperativeStatus = {
-        ...cooperativeStatus,
-        [roundTitle]: isChecked,
-      };
+    const handleCooperativeChange = (roundId, isChecked) => {
+      if (!confirmPastChange()) return;
+      const nextRounds = rounds.map(round =>
+        round.id === roundId ? { ...round, cooperative: isChecked } : round
+      );
       if (latestStateRef.current) {
-        latestStateRef.current = {
-          ...latestStateRef.current,
-          cooperativeStatus: nextCooperativeStatus,
-        };
+        latestStateRef.current = { ...latestStateRef.current, rounds: nextRounds };
       }
-      setCooperativeStatus(nextCooperativeStatus);
+      setRounds(nextRounds);
       markDirty();
     };
-
-    const handleReplayChange = (roundTitle, isChecked) => {
-        setIsReplay(prevState => ({
-            ...prevState,
-            [roundTitle]: isChecked,
-        }));
-      markDirty();
-    };
-
-    useEffect(() => {
-        console.log('roundCreators changed', roundCreators);
-      }, [roundCreators]);
-
-    useEffect(() => {
-        console.log('rounds changed', rounds);
-      }, [rounds]);
 
     const handleCrownWinnerClick = useCallback(() => {
       const nextWinnerField =
@@ -2929,14 +2343,6 @@ const PlayerTable = () => {
         document.removeEventListener('touchstart', handleDatePickerClickAway, true);
       };
     }, [openDatePicker]);
-
-    const handleMaxScoreChange = (roundTitle, newMaxScore) => {
-                setMaxScores(prevScores => ({
-            ...prevScores,
-            [roundTitle]: newMaxScore
-        }));
-        markDirty();
-    };
 
     const setStylePointAnchor = useCallback((playerField, node) => {
       if (node) {
@@ -3038,7 +2444,7 @@ const PlayerTable = () => {
 
     const buildCurrentSavePayload = useCallback(() => {
         const currentState = latestStateRef.current;
-        if (!currentState) {
+        if (!currentState?.selectedDate || currentState.selectedDate !== lastHydratedRoundsDateRef.current) {
             return null;
         }
 
@@ -3064,143 +2470,44 @@ const PlayerTable = () => {
     }, []);
 
 
-    const handleRoundCreatorChange = (roundTitle, creatorSlot, newCreatorName) => {
-      const normalizedCreatorName = getNormalizedCreatorName(newCreatorName);
-
-      if (creatorSlot === 'secondary') {
-        setSecondaryRoundCreators(prevRoundCreators => ({
-          ...prevRoundCreators,
-          [roundTitle]: normalizedCreatorName,
-        }));
-      } else {
-        setRoundCreators(prevRoundCreators => ({
-          ...prevRoundCreators,
-          [roundTitle]: normalizedCreatorName,
-        }));
-      }
-
-      const currentCreatorNames = getRoundCreatorPair(roundTitle);
-      const nextCreatorNames = creatorSlot === 'secondary'
-        ? [currentCreatorNames[0] || '', normalizedCreatorName]
-        : [normalizedCreatorName, currentCreatorNames[1] || ''];
-
-      setScores(prevScores => {
-        return clearCreatorScoreForRound(prevScores, players, roundTitle, nextCreatorNames);
-      });
-
-      setRounds(prevRounds => {
-        const newRounds = [...prevRounds];
-        const roundIndex = newRounds.findIndex(round => round.title === roundTitle);
-        if (roundIndex !== -1) {
-          const nextRound = { ...newRounds[roundIndex] };
-          nextRound.creator = nextCreatorNames[0] || '';
-          nextRound.secondary_creator = nextCreatorNames[1] || '';
-
-          nextCreatorNames.forEach(creatorName => {
-            const creatorField = getScoreFieldForName(creatorName);
-            if (!creatorField) {
-              return;
-            }
-
-            nextRound[creatorField] = null;
-            const currentExtraScores = getRoundExtraScores(nextRound);
-            if (Object.prototype.hasOwnProperty.call(currentExtraScores, creatorField)) {
-              const nextExtraScores = { ...currentExtraScores };
-              delete nextExtraScores[creatorField];
-              nextRound.extra_scores = nextExtraScores;
-            }
-          });
-
-          newRounds[roundIndex] = nextRound;
-        }
-        return newRounds;
-      });
-
-      markDirty();
+    const handleRoundCreatorChange = (roundId, field, name) => {
+      updateRound(roundId, round => setRoundCreator(round, field, getNormalizedCreatorName(name)));
     };
 
-    const handleCreatorChange = (roundTitle, newCreatorName) => {
-      handleRoundCreatorChange(roundTitle, 'primary', newCreatorName);
-    };
-
-    const handleSecondaryCreatorChange = (roundTitle, newCreatorName) => {
-      handleRoundCreatorChange(roundTitle, 'secondary', newCreatorName);
-    };
-
-    const handleSetCellAsJoker = useCallback(() => {
-      if (!scoreCellMenu.playerField || !scoreCellMenu.roundTitle) {
-        return;
-      }
-
-      const currentJokerRounds = getSelectedJokerRoundsForPlayer(scoreCellMenu.playerField);
-      const jokerAction = getScoreCellJokerAction(
-        currentJokerRounds,
-        scoreCellMenu.roundTitle,
-        scoreCellMenu.secondaryJokerMode,
-      );
-
-      if (jokerAction.mode === 'clear') {
-        handleJokerSelectionChange(scoreCellMenu.playerField, scoreCellMenu.roundTitle, {
-          clearRound: scoreCellMenu.roundTitle,
-          skipConfirm: true,
-        });
-      } else if (jokerAction.mode === 'secondary') {
-        handleJokerSelectionChange(scoreCellMenu.playerField, scoreCellMenu.roundTitle, {
-          addSecondary: true,
-          skipConfirm: true,
-        });
-      } else {
-        handleJokerSelectionChange(scoreCellMenu.playerField, scoreCellMenu.roundTitle, {
-          skipConfirm: true,
-        });
-      }
-      closeScoreCellMenu();
-    }, [
-      closeScoreCellMenu,
-      getSelectedJokerRoundsForPlayer,
-      handleJokerSelectionChange,
-      scoreCellMenu.playerField,
-      scoreCellMenu.roundTitle,
+    const menuRound = rounds.find(round => round.id === scoreCellMenu.roundId);
+    const scoreCellJokerMenuAction = getScoreCellJokerAction(
+      selectedRounds[scoreCellMenu.playerField],
+      scoreCellMenu.roundId,
       scoreCellMenu.secondaryJokerMode,
-    ]);
+    );
+    const scoreCellUsesMedian = isMedianScoreAssigned(
+      medianScoreAssignments, scoreCellMenu.playerField, scoreCellMenu.roundId,
+    );
+    const scoreCellMedianIsDisabled = playerMatchesAnyCreator(menuRound, scoreCellMenu.playerField);
 
-    const handleSetCellAsCreator = useCallback(() => {
-      if (!scoreCellMenu.playerDisplayName || !scoreCellMenu.roundTitle) {
-        return;
-      }
-
-      if (!confirmPastChange()) {
-        return;
-      }
-
-      handleCreatorChange(scoreCellMenu.roundTitle, scoreCellMenu.playerDisplayName);
+    const handleSetCellAsJoker = () => {
+      if (!menuRound) return;
+      handleJokerSelectionChange(scoreCellMenu.playerField, menuRound.id, scoreCellJokerMenuAction.mode);
       closeScoreCellMenu();
-    }, [closeScoreCellMenu, scoreCellMenu.playerDisplayName, scoreCellMenu.roundTitle]);
+    };
+
+    const handleSetCellAsCreator = () => {
+      if (!menuRound || !confirmPastChange()) return;
+      handleRoundCreatorChange(menuRound.id, 'creator', scoreCellMenu.playerDisplayName);
+      closeScoreCellMenu();
+    };
 
     const handleToggleCellMedian = () => {
-      if (!scoreCellMenu.playerField || !scoreCellMenu.roundTitle) {
-        return;
-      }
-      if (!confirmPastChange()) {
-        return;
-      }
-      const selectedRound = rounds.find(round => round.title === scoreCellMenu.roundTitle);
-      if (roundIncludesCreator(
-        scoreCellMenu.roundTitle,
-        scoreCellMenu.playerDisplayName,
-        selectedRound,
-      )) {
-        return;
-      }
+      if (!menuRound || scoreCellMedianIsDisabled || !confirmPastChange()) return;
 
       setMedianScoreAssignments(prevAssignments => {
         const playerAssignments = Array.isArray(prevAssignments[scoreCellMenu.playerField])
           ? prevAssignments[scoreCellMenu.playerField]
           : [];
-        const currentlyAssigned = playerAssignments.includes(scoreCellMenu.roundTitle);
+        const currentlyAssigned = playerAssignments.includes(scoreCellMenu.roundId);
         const nextPlayerAssignments = currentlyAssigned
-          ? playerAssignments.filter(title => title !== scoreCellMenu.roundTitle)
-          : [...playerAssignments, scoreCellMenu.roundTitle];
+          ? playerAssignments.filter(id => id !== scoreCellMenu.roundId)
+          : [...playerAssignments, scoreCellMenu.roundId];
         const nextAssignments = { ...prevAssignments };
 
         if (nextPlayerAssignments.length) {
@@ -3213,26 +2520,6 @@ const PlayerTable = () => {
       closeScoreCellMenu();
       markDirty();
     };
-
-    const scoreCellMenuJokerRounds = scoreCellMenu.playerField
-      ? getSelectedJokerRoundsForPlayer(scoreCellMenu.playerField)
-      : [];
-    const scoreCellJokerMenuAction = getScoreCellJokerAction(
-      scoreCellMenuJokerRounds,
-      scoreCellMenu.roundTitle,
-      scoreCellMenu.secondaryJokerMode,
-    );
-    const scoreCellJokerMenuLabel = scoreCellJokerMenuAction.label;
-    const scoreCellUsesMedian = isMedianScoreAssigned(
-      medianScoreAssignments,
-      scoreCellMenu.playerField,
-      scoreCellMenu.roundTitle,
-    );
-    const scoreCellMedianIsDisabled = roundIncludesCreator(
-      scoreCellMenu.roundTitle,
-      scoreCellMenu.playerDisplayName,
-      rounds.find(round => round.title === scoreCellMenu.roundTitle),
-    );
 
     const saveData = useCallback(() => {
         if (saveInFlightRef.current) {
@@ -3310,6 +2597,7 @@ const PlayerTable = () => {
 
     useEffect(() => {
       const flushPendingSave = () => {
+        if (isSavedRef.current) return;
         const saveRequest = buildCurrentSavePayload();
         if (!saveRequest) {
           return;
@@ -3343,35 +2631,6 @@ const PlayerTable = () => {
       };
     }, [buildCurrentSavePayload, csrfToken, getApiHeaders, url]);
 
-    const formatRoundData = (round, index) => {
-      let formattedData = {
-        creator: roundCreators[round.title] || '',
-        secondary_creator: secondaryRoundCreators[round.title] || '',
-        title: round.title || '',
-        major_category: selectedMajorCategories[round.title] || '',
-        minor_category1: selectedMinor1Categories[round.title] || '',
-        minor_category2: selectedMinor2Categories[round.title] || '',
-        date: round.date || new Date(),
-        round_number: index + 1,
-        max_score: maxScores[round.title] || 10,
-        replay: isReplay[round.title] || false,
-        cooperative: cooperativeStatus[round.title] || false,
-        notes: round.notes || '', // You can update this field as necessary
-        link: round.link || '',  // You can update this field as necessary
-        id: round.id || 0,
-      };
-        Object.keys(scores).forEach((key) => {
-            if(key.startsWith('score_')) {
-                // as long as scores[key][round.title] is not null, add it to the formattedData object
-              formattedData[key] = scores[key][round.title] || null;
-              if (scores[key][round.title] === 0)
-                formattedData[key] = 0;
-            }
-        });
-
-    return formattedData;
-    };
-
     const handleAddColumn = (date, number) => {
         const confirmChange = confirmPastChange()
         if (!confirmChange) return;
@@ -3394,8 +2653,6 @@ const PlayerTable = () => {
         .then(data => {
             console.log('New Round Created:', data);
             setRounds(prevRounds => [...prevRounds, data]);
-            setTempTitles(prevTitles => [...prevTitles, data.title]);
-            setTempLinks(prevLinks => [...prevLinks, data.link]);
             serverRoundSnapshotRef.current = {
               ...serverRoundSnapshotRef.current,
               [data.id]: makeRoundSnapshot(data),
@@ -3405,22 +2662,6 @@ const PlayerTable = () => {
         .catch((error) => {
             pendingMutationIdsRef.current.delete(mutationId);
             console.error('Error:', error);
-        });
-    }
-
-    const handleTempTitleChange = (index, newTitle) => {
-        setTempTitles(prevTitles => {
-            const newTitles = [...prevTitles];
-            newTitles[index] = newTitle;
-            return newTitles;
-        });
-    }
-
-    const handleTempLinkChange = (index, newLink) => {
-        setTempLinks(prevLinks => {
-            const newLinks = [...prevLinks];
-            newLinks[index] = newLink;
-            return newLinks;
         });
     }
 
@@ -3456,37 +2697,12 @@ const PlayerTable = () => {
         .then(data => {
             console.log('Success:', data);
             setRounds(prevRounds => prevRounds.filter(round => round.id !== roundId));
-            // get the index of the round to remove
-            const index = rounds.findIndex(round => round.id === roundId);
-            // remove the title from tempTitles at the same index
-            setTempTitles(prevTitles => prevTitles.filter((title, titleIndex) => titleIndex !== index));
-            setTempLinks(prevLinks => prevLinks.filter((link, linkIndex) => linkIndex !== index));
-            setSelectedRounds(prevSelectedRounds => {
-              const nextSelectedRounds = { ...prevSelectedRounds };
-              const deletedRound = rounds.find(round => round.id === roundId);
-              if (!deletedRound) {
-                return nextSelectedRounds;
-              }
-              Object.keys(nextSelectedRounds).forEach(playerField => {
-                const filteredSelection = normalizeSelectedJokerSelection(nextSelectedRounds[playerField])
-                  .filter(title => title !== deletedRound.title);
-                nextSelectedRounds[playerField] = buildStoredJokerSelection(filteredSelection);
-              });
-              return nextSelectedRounds;
-            });
-            setMedianScoreAssignments(prevAssignments => {
-              const nextAssignments = {};
-              const deletedRound = rounds.find(round => round.id === roundId);
-              Object.entries(prevAssignments).forEach(([playerField, assignedRounds]) => {
-                const remainingAssignments = (assignedRounds || []).filter(title => (
-                  title !== deletedRound?.title
-                ));
-                if (remainingAssignments.length) {
-                  nextAssignments[playerField] = remainingAssignments;
-                }
-              });
-              return nextAssignments;
-            });
+            const removeDeletedRound = selections => Object.fromEntries(
+              Object.entries(selections).map(([player, ids]) => [player, ids.filter(id => id !== roundId)]),
+            );
+            setSelectedRounds(removeDeletedRound);
+            setMedianScoreAssignments(removeDeletedRound);
+            setSelectedRoundId(current => current === roundId ? null : current);
             const nextRoundSnapshot = { ...serverRoundSnapshotRef.current };
             delete nextRoundSnapshot[roundId];
             serverRoundSnapshotRef.current = nextRoundSnapshot;
@@ -3602,16 +2818,13 @@ const PlayerTable = () => {
             <RoundSwitchSelect
               className={"showonsmall"}
               inputProps={{ 'aria-label': 'Switch Round' }}
-              value={selectedColumnIndex.toString()}
+              value={visibleRoundId ?? 'joker'}
               MenuProps={dropdownMenuProps}
-              onChange={e => {
-                  const value = parseInt(e.target.value, 10);
-                  setSelectedColumnIndex(value);
-              }}
+              onChange={e => setSelectedRoundId(e.target.value === 'joker' ? null : e.target.value)}
           >
-              <MenuItem value={1}>Joker</MenuItem>
-              {rounds.map((round, index) => (
-                  <MenuItem key={index} value={index+2}>{round.title}</MenuItem>
+              <MenuItem value="joker">Joker</MenuItem>
+              {rounds.map(round => (
+                  <MenuItem key={round.id} value={round.id}>{roundLabels.get(round.id)}</MenuItem>
               ))}
           </RoundSwitchSelect>
         </RoundSwitchFormControl>
@@ -3624,16 +2837,16 @@ const PlayerTable = () => {
       <DetailsSection>
         <DetailsSectionTitle>Round Details</DetailsSectionTitle>
         <DetailsRoundGrid>
-          {rounds.map((round, index) => (
-            <DetailsRoundCard key={round.id || round.title || index}>
-              <DetailsRoundTitle>{round.title || `Round ${index + 1}`}</DetailsRoundTitle>
+          {rounds.map(round => (
+            <DetailsRoundCard key={round.id}>
+              <DetailsRoundTitle>{roundLabels.get(round.id)}</DetailsRoundTitle>
               <DetailsToggleGrid>
                 <DetailToggleLabel
                   control={
                     <Checkbox
                       className="star-ricochet"
-                      checked={Boolean(isReplay[round.title])}
-                      onChange={(event) => handleReplayChange(round.title, event.target.checked)}
+                      checked={Boolean(round.replay)}
+                      onChange={(event) => handleRoundFieldChange(round.id, 'replay', event.target.checked)}
                     />
                   }
                   label="Replay"
@@ -3642,8 +2855,8 @@ const PlayerTable = () => {
                   control={
                     <Checkbox
                       className="star-ricochet"
-                      checked={Boolean(cooperativeStatus[round.title])}
-                      onChange={(event) => handleCooperativeChange(round.title, event.target.checked)}
+                      checked={Boolean(round.cooperative)}
+                      onChange={(event) => handleCooperativeChange(round.id, event.target.checked)}
                     />
                   }
                   label="Co-op"
@@ -3653,8 +2866,8 @@ const PlayerTable = () => {
                 <DetailsField>
                   <MetadataFieldLabel>Max Score</MetadataFieldLabel>
                   <DetailTextField
-                    value={maxScores[round.title] || 10}
-                    onChange={(e) => handleMaxScoreChange(round.title, parseFloat(e.target.value))}
+                    value={round.max_score ?? 10}
+                    onChange={(e) => handleRoundFieldChange(round.id, 'max_score', parseFloat(e.target.value))}
                     type="number"
                     inputProps={{ step: 0.5, min: 1, max: 100 }}
                   />
@@ -3664,8 +2877,8 @@ const PlayerTable = () => {
                   <MetadataFormControl>
                     <StyledSelect
                       MenuProps={dropdownMenuProps}
-                      value={roundCreators[round.title] || ''}
-                      onChange={(e) => handleCreatorChange(round.title, e.target.value)}
+                      value={getNormalizedCreatorName(round.creator)}
+                      onChange={(e) => handleRoundCreatorChange(round.id, 'creator', e.target.value)}
                     >
                       <MenuItem value="">Unknown</MenuItem>
                       {creatorOptions.map((player, creatorIndex) => (
@@ -3681,8 +2894,8 @@ const PlayerTable = () => {
                   <MetadataFormControl>
                     <StyledSelect
                       MenuProps={dropdownMenuProps}
-                      value={secondaryRoundCreators[round.title] || ''}
-                      onChange={(e) => handleSecondaryCreatorChange(round.title, e.target.value)}
+                      value={getNormalizedCreatorName(round.secondary_creator)}
+                      onChange={(e) => handleRoundCreatorChange(round.id, 'secondary_creator', e.target.value)}
                     >
                       <MenuItem value="">None</MenuItem>
                       {creatorOptions.map((player, creatorIndex) => (
@@ -3698,8 +2911,8 @@ const PlayerTable = () => {
                   <MetadataFormControl>
                     <StyledSelect
                       MenuProps={dropdownMenuProps}
-                      value={selectedMajorCategories[round.title] || ''}
-                      onChange={(e) => handleMajorCategoryChange(round.title, e.target.value)}
+                      value={round.major_category || ''}
+                      onChange={(e) => handleRoundFieldChange(round.id, 'major_category', e.target.value)}
                     >
                       {majorCategories.sort((a, b) => a.localeCompare(b)).map((category, categoryIndex) => (
                         <MenuItem key={categoryIndex} value={category}>
@@ -3714,8 +2927,8 @@ const PlayerTable = () => {
                   <MetadataFormControl>
                     <StyledSelect
                       MenuProps={dropdownMenuProps}
-                      value={selectedMinor1Categories[round.title] || ''}
-                      onChange={(e) => handleMinor1CategoryChange(round.title, e.target.value)}
+                      value={round.minor_category1 || ''}
+                      onChange={(e) => handleRoundFieldChange(round.id, 'minor_category1', e.target.value)}
                     >
                       {minor1Categories.sort((a, b) => a.localeCompare(b)).map((category, categoryIndex) => (
                         <MenuItem key={categoryIndex} value={category}>
@@ -3730,8 +2943,8 @@ const PlayerTable = () => {
                   <MetadataFormControl>
                     <StyledSelect
                       MenuProps={dropdownMenuProps}
-                      value={selectedMinor2Categories[round.title] || ''}
-                      onChange={(e) => handleMinor2CategoryChange(round.title, e.target.value)}
+                      value={round.minor_category2 || ''}
+                      onChange={(e) => handleRoundFieldChange(round.id, 'minor_category2', e.target.value)}
                     >
                       {minor2Categories.sort((a, b) => a.localeCompare(b)).map((category, categoryIndex) => (
                         <MenuItem key={categoryIndex} value={category}>
@@ -3745,9 +2958,9 @@ const PlayerTable = () => {
               <DetailsField>
                 <MetadataFieldLabel>Slide Link</MetadataFieldLabel>
                 <DetailTextField
-                  value={tempLinks[index]}
-                  onChange={(e) => handleTempLinkChange(index, e.target.value)}
-                  onBlur={(e) => handleLinkChange(index, e.target.value)}
+                  value={tempLinks[round.id] ?? round.link ?? ''}
+                  onChange={e => setTempLinks({ ...tempLinks, [round.id]: e.target.value })}
+                  onBlur={e => commitRoundDraft(round, 'link', e.target.value, setTempLinks)}
                   multiline
                   maxRows={2}
                 />
@@ -4018,15 +3231,13 @@ const PlayerTable = () => {
                     Player
                 </motion.div>
             </div></StyledTableCell>
-            <StyledTableCell className={selectedColumnIndex === 1 ? 'selected-column' : ''}><div className={"textCell"}>Joker</div></StyledTableCell>
-            {rounds.map((round, index) => (
-              <StyledTableCell key={index} className={index + 2 === selectedColumnIndex ? 'selected-column' : ''}>
+            <StyledTableCell className={visibleRoundId === null ? 'selected-column' : ''}><div className={"textCell"}>Joker</div></StyledTableCell>
+            {rounds.map(round => (
+              <StyledTableCell key={round.id} className={round.id === visibleRoundId ? 'selected-column' : ''}>
                 <StyledTextField
-                    value={tempTitles[index]} // set the default value to round.title
-                    onChange={(e) => {handleTempTitleChange(index, e.target.value)}} // update the temp title on change
-                    onBlur={(e) => {
-                        handleRoundTitleChange(index, e.target.value); // update the global state on blur
-                    }}
+                    value={tempTitles[round.id] ?? round.title ?? ''}
+                    onChange={e => setTempTitles({ ...tempTitles, [round.id]: e.target.value })}
+                    onBlur={e => commitRoundDraft(round, 'title', e.target.value, setTempTitles)}
                     fullWidth
                     multiline
                     rowsMax={3}
@@ -4045,7 +3256,7 @@ const PlayerTable = () => {
         <TableBody>
           {sortedPlayersForDisplay.map((player) => {
               const stylePointTheme = getStylePointTheme(stylePoints, player);
-              const activeJokerRouletteTitle = jokerRouletteHighlights[player];
+              const activeJokerRouletteId = jokerRouletteHighlights[player];
               const isJokerRouletteSpinning = Boolean(jokerRouletteSpinningPlayers[player]);
               const playerDisplayName = getDisplayNameForPlayerField(player);
               const playerIconUrl = getPlayerIconUrl(playerIconMap, player);
@@ -4091,7 +3302,7 @@ const PlayerTable = () => {
                           </PlayerNameAnchor>
                       </PlayerNameStack>
                   </StyledTableCell>
-                  <StyledTableCell sx={{maxWidth: '200px'}} className={selectedColumnIndex === 1 ? 'selected-column' : ''}>
+                  <StyledTableCell sx={{maxWidth: '200px'}} className={visibleRoundId === null ? 'selected-column' : ''}>
                       <JokerFormControl>
                           <InputLabel id="demo-simple-select-label"></InputLabel>
                           <JokerSelect
@@ -4099,7 +3310,7 @@ const PlayerTable = () => {
                               labelId="demo-simple-select-label"
                               id="demo-simple-select"
                               displayEmpty
-                              value={isJokerRouletteSpinning ? JOKER_RANDOMIZE_VALUE : getPrimaryJokerRoundForPlayer(player)}
+                              value={isJokerRouletteSpinning ? JOKER_RANDOMIZE_VALUE : (selectedRounds[player]?.[0] ?? 'Select')}
                               renderValue={(value) => {
                                 if (value === JOKER_RANDOMIZE_VALUE) {
                                   return <span style={{ color: '#f6c343', fontWeight: 700 }}>Randomizing...</span>;
@@ -4109,8 +3320,8 @@ const PlayerTable = () => {
                               onChange={(event) => handleJokerSelectionChange(player, event.target.value)}
                           >
                               <MenuItem value={"Select"}>- Select -</MenuItem>
-                              {rounds.map((round, index) => (
-                                  <MenuItem value={round.title} key={index}>{round.title}</MenuItem>
+                              {rounds.map(round => (
+                                  <MenuItem value={round.id} key={round.id}>{roundLabels.get(round.id)}</MenuItem>
                               ))}
                               <MenuItem
                                   value={JOKER_RANDOMIZE_VALUE}
@@ -4121,18 +3332,18 @@ const PlayerTable = () => {
                           </JokerSelect>
                       </JokerFormControl>
                   </StyledTableCell>
-                  {rounds.map((round, index) => (
+                  {rounds.map(round => (
                       (() => {
-                        const jokerRoundsForPlayer = getSelectedJokerRoundsForPlayer(player);
+                        const jokerRoundsForPlayer = selectedRounds[player] || [];
                         const isDoubleJoker = jokerRoundsForPlayer.length > 1;
-                        const isJokerCell = !isJokerRouletteSpinning && jokerRoundsForPlayer.includes(round.title);
-                        const isCreatorCell = roundIncludesCreator(round.title, playerDisplayName, round);
+                        const isJokerCell = !isJokerRouletteSpinning && jokerRoundsForPlayer.includes(round.id);
+                        const isCreatorCell = playerMatchesAnyCreator(round, player);
                         const isMedianCell = (
                           !isCreatorCell &&
-                          isMedianScoreAssigned(medianScoreAssignments, player, round.title)
+                          isMedianScoreAssigned(medianScoreAssignments, player, round.id)
                         );
                         const scoreCellClassName = [
-                          index + 2 === selectedColumnIndex ? 'selected-column' : '',
+                          round.id === visibleRoundId ? 'selected-column' : '',
                           (isJokerCell || isCreatorCell) ? 'star-ricochet' : '',
                         ].filter(Boolean).join(' ');
 
@@ -4140,12 +3351,12 @@ const PlayerTable = () => {
                       <StyledTableCell
                            sx={{color:textColor}}
                            className={scoreCellClassName}
-                          key={index}
+                          key={round.id}
                           contentEditable={!isMedianCell}
                           suppressContentEditableWarning
                           style={{
                               backgroundColor:
-                                  activeJokerRouletteTitle === round.title
+                                  activeJokerRouletteId === round.id
                                       ? '#f3bc34'
                                       : isMedianCell
                                       ? '#b9c0c7'
@@ -4158,23 +3369,16 @@ const PlayerTable = () => {
                               fontFamily: 'Monaco',
                                 fontSize: "1rem",
                           }}
-                          onContextMenu={(event) => handleScoreCellContextMenu(event, player, round.title)}
-                          onTouchStart={(event) => handleScoreCellTouchStart(event, player, round.title)}
+                          onContextMenu={(event) => handleScoreCellContextMenu(event, player, round.id)}
+                          onTouchStart={(event) => handleScoreCellTouchStart(event, player, round.id)}
                           onTouchEnd={clearScoreCellLongPress}
                           onTouchMove={clearScoreCellLongPress}
                           onTouchCancel={clearScoreCellLongPress}
                           onBlur={isMedianCell
                             ? undefined
-                            : (event) => handleScoreChange(event, player, round.title, round)}
+                            : (event) => handleScoreChange(event, player, round.id)}
                       >
-                          {getRoundScoreForDisplay(
-                            rounds,
-                            scores,
-                            player,
-                            round,
-                            medianScores,
-                            medianScoreAssignments,
-                          )}
+                          {getRoundScoreForDisplay(round, player, medianScores, medianScoreAssignments)}
                       </StyledTableCell>
                         );
                       })()
@@ -4183,7 +3387,6 @@ const PlayerTable = () => {
                   <div className={"textCell"}>
                     {getDisplayedJokerBonus(
                       rounds,
-                      scores,
                       player,
                       selectedRounds[player],
                       medianScores,
@@ -4192,14 +3395,13 @@ const PlayerTable = () => {
                   </div>
                 </StyledTableCell>
                   <StyledTableCell><div className={"textCell"}>
-                    {getDisplayedCreatorBonus(rounds, player, selectedRounds[player], medianScores)}
+                    {getDisplayedCreatorBonus(rounds, player, medianScores)}
                   </div></StyledTableCell>
 
                   <StyledTableCell>
                       <div className={"textCell"}>
                         {getDisplayedFinalTotal(
                           rounds,
-                          scores,
                           player,
                           selectedRounds[player],
                           medianScores,
@@ -4218,14 +3420,14 @@ const PlayerTable = () => {
           <StyledTableRow>
             <TableCell></TableCell> {/* Empty cell for the player column */}
             <TableCell></TableCell> {/* Empty cell for the joker column */}
-              {rounds.map((round, index) => (
-                  <StyledTableCell key={index} className={index + 2 === selectedColumnIndex ? 'selected-column' : ''}>
+              {rounds.map(round => (
+                  <StyledTableCell key={round.id} className={round.id === visibleRoundId ? 'selected-column' : ''}>
                     <CoopRowToggleLabel
                       control={
                         <Checkbox
                           className="star-ricochet"
-                          checked={cooperativeStatus[round.title] || false}
-                          onChange={(event) => handleCooperativeChange(round.title, event.target.checked)}
+                          checked={round.cooperative || false}
+                          onChange={(event) => handleCooperativeChange(round.id, event.target.checked)}
                         />
                       }
                       label="Co-op"
@@ -4283,7 +3485,7 @@ const PlayerTable = () => {
         </MetadataGrid>
       </MetadataSection>
       <Menu
-        open={scoreCellMenu.mouseY !== null}
+        open={Boolean(menuRound) && scoreCellMenu.mouseY !== null}
         onClose={closeScoreCellMenu}
         anchorReference="anchorPosition"
         anchorPosition={
@@ -4314,11 +3516,11 @@ const PlayerTable = () => {
         }}
       >
         <MenuItem disabled>
-          {scoreCellMenu.playerDisplayName && scoreCellMenu.roundTitle
-            ? `${scoreCellMenu.playerDisplayName} • ${scoreCellMenu.roundTitle}`
+          {scoreCellMenu.playerDisplayName && scoreCellMenu.roundId
+            ? `${scoreCellMenu.playerDisplayName} • ${roundLabels.get(scoreCellMenu.roundId)}`
             : 'Cell actions'}
         </MenuItem>
-        <MenuItem onClick={handleSetCellAsJoker}>{scoreCellJokerMenuLabel}</MenuItem>
+        <MenuItem onClick={handleSetCellAsJoker}>{scoreCellJokerMenuAction.label}</MenuItem>
         {scoreCellMenu.secondaryJokerMode && (
           <MenuItem onClick={handleToggleCellMedian} disabled={scoreCellMedianIsDisabled}>
             {scoreCellUsesMedian ? 'Use Entered Score' : 'Use Median'}

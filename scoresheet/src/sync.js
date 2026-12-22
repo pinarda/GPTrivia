@@ -1,10 +1,10 @@
 import {
-  buildRoundScorePayload,
   FIXED_SCORE_FIELDS,
   getPlayerFieldForName,
   getPlayerStorageKey,
   getRoundExtraScores,
 } from './playerScores';
+import { parsePresentationJson } from './presentationData';
 
 const SCORE_FIELDS = FIXED_SCORE_FIELDS;
 
@@ -57,22 +57,6 @@ function valuesEqual(left, right) {
   return stableSerialize(left) === stableSerialize(right);
 }
 
-function parseMaybeJson(value, fallback) {
-  if (value === null || value === undefined || value === '') {
-    return fallback;
-  }
-
-  if (typeof value === 'object') {
-    return value;
-  }
-
-  try {
-    return JSON.parse(value.replace(/'/g, '"'));
-  } catch (error) {
-    return fallback;
-  }
-}
-
 export function createClientId() {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
     return crypto.randomUUID();
@@ -86,7 +70,7 @@ export function createMutationId() {
 }
 
 export function normalizeStylePoints(stylePoints) {
-  const parsedStylePoints = parseMaybeJson(stylePoints, {});
+  const parsedStylePoints = parsePresentationJson(stylePoints, {});
   const normalized = {};
 
   Object.entries(parsedStylePoints || {}).forEach(([player, value]) => {
@@ -105,11 +89,11 @@ export function normalizeSelectedRounds(selectedRounds) {
   const normalized = {};
 
   Object.entries(selectedRounds || {}).forEach(([player, roundSelection]) => {
-    const roundTitles = Array.isArray(roundSelection)
-      ? [...new Set(roundSelection.filter(title => title && title !== 'Select'))].slice(0, 2)
-      : (roundSelection && roundSelection !== 'Select' ? [roundSelection] : []);
+    const roundIds = Array.isArray(roundSelection)
+      ? [...new Set(roundSelection.filter(Number.isInteger))].slice(0, 2)
+      : (Number.isInteger(roundSelection) ? [roundSelection] : []);
 
-    if (!roundTitles.length) {
+    if (!roundIds.length) {
       return;
     }
 
@@ -119,7 +103,7 @@ export function normalizeSelectedRounds(selectedRounds) {
       return;
     }
 
-    normalized[playerKey] = roundTitles.length === 1 ? roundTitles[0] : roundTitles;
+    normalized[playerKey] = roundIds.length === 1 ? roundIds[0] : roundIds;
   });
 
   return normalized;
@@ -129,14 +113,14 @@ export function normalizeMedianScoreAssignments(medianScoreAssignments) {
   const normalized = {};
 
   Object.entries(medianScoreAssignments || {}).forEach(([player, roundSelection]) => {
-    const roundTitles = Array.isArray(roundSelection)
-      ? [...new Set(roundSelection.filter(Boolean))]
-      : (roundSelection ? [roundSelection] : []);
+    const roundIds = Array.isArray(roundSelection)
+      ? [...new Set(roundSelection.filter(Number.isInteger))]
+      : (Number.isInteger(roundSelection) ? [roundSelection] : []);
     const playerField = getPlayerFieldForName(player);
     const playerKey = getPlayerStorageKey(playerField);
 
-    if (playerKey && roundTitles.length) {
-      normalized[playerKey] = roundTitles;
+    if (playerKey && roundIds.length) {
+      normalized[playerKey] = roundIds;
     }
   });
 
@@ -156,53 +140,18 @@ export function normalizePlayerList(players) {
   return normalized;
 }
 
-function resolveScoreValue(scoreField, roundTitle, scores, round) {
-  const scoreMap = scores?.[scoreField];
-  if (scoreMap && Object.prototype.hasOwnProperty.call(scoreMap, roundTitle)) {
-    return scoreMap[roundTitle];
-  }
-
-  if (Object.prototype.hasOwnProperty.call(getRoundExtraScores(round), scoreField)) {
-    return getRoundExtraScores(round)[scoreField];
-  }
-
-  return round[scoreField] ?? null;
-}
-
-export function buildRoundState(round, index, state) {
-  const roundTitle = round.title || '';
-
-  const roundState = {
-    id: round.id || 0,
-    creator: state.roundCreators?.[roundTitle] ?? round.creator ?? '',
-    secondary_creator: state.secondaryRoundCreators?.[roundTitle] ?? round.secondary_creator ?? '',
-    title: roundTitle,
-    major_category: state.selectedMajorCategories?.[roundTitle] ?? round.major_category ?? '',
-    minor_category1: state.selectedMinor1Categories?.[roundTitle] ?? round.minor_category1 ?? '',
-    minor_category2: state.selectedMinor2Categories?.[roundTitle] ?? round.minor_category2 ?? '',
-    date: round.date || '',
+export function buildRoundState(round, index) {
+  return {
+    id: round.id,
+    ...makeRoundSnapshot(round),
     round_number: index + 1,
-    max_score: state.maxScores?.[roundTitle] ?? round.max_score ?? 10,
-    replay: state.isReplay?.[roundTitle] ?? round.replay ?? false,
-    cooperative: state.cooperativeStatus?.[roundTitle] ?? round.cooperative ?? false,
-    notes: round.notes || '',
-    link: round.link || '',
-    extra_scores: {},
   };
-
-  const scorePayload = buildRoundScorePayload(round, state.scores, state.players);
-  SCORE_FIELDS.forEach(scoreField => {
-    roundState[scoreField] = scorePayload[scoreField] ?? resolveScoreValue(scoreField, roundTitle, state.scores, round);
-  });
-  roundState.extra_scores = scorePayload.extra_scores || {};
-
-  return roundState;
 }
 
 export function buildPresentationState(state) {
   return {
     round_names: (state.rounds || []).map(round => round.title || ''),
-    creator_list: (state.rounds || []).map(round => state.roundCreators?.[round.title] ?? round.creator ?? ''),
+    creator_list: (state.rounds || []).map(round => round.creator ?? ''),
     joker_round_indices: normalizeSelectedRounds(state.selectedRounds),
     median_score_assignments: normalizeMedianScoreAssignments(state.medianScoreAssignments),
     player_list: normalizePlayerList(state.players),
@@ -220,7 +169,7 @@ export function makeRoundSnapshot(round) {
 
   ROUND_FIELDS.forEach(field => {
     if (field === 'extra_scores') {
-      snapshot[field] = round[field] ?? {};
+      snapshot[field] = getRoundExtraScores(round);
       return;
     }
     snapshot[field] = round[field] ?? null;
@@ -235,13 +184,11 @@ export function makePresentationSnapshot(selectedPresentation) {
   }
 
   return {
-    round_names: Array.isArray(selectedPresentation.round_names) ? selectedPresentation.round_names : [],
-    creator_list: Array.isArray(selectedPresentation.creator_list) ? selectedPresentation.creator_list : [],
-    joker_round_indices: parseMaybeJson(selectedPresentation.joker_round_indices, {}),
-    median_score_assignments: normalizeMedianScoreAssignments(
-      parseMaybeJson(selectedPresentation.median_score_assignments, {}),
-    ),
-    player_list: parseMaybeJson(selectedPresentation.player_list, {}),
+    round_names: parsePresentationJson(selectedPresentation.round_names, []),
+    creator_list: parsePresentationJson(selectedPresentation.creator_list, []),
+    joker_round_indices: parsePresentationJson(selectedPresentation.joker_round_indices, {}),
+    median_score_assignments: parsePresentationJson(selectedPresentation.median_score_assignments, {}),
+    player_list: parsePresentationJson(selectedPresentation.player_list, {}),
     host: selectedPresentation.host || '',
     scorekeeper: selectedPresentation.scorekeeper || '',
     tiebreak_winner: selectedPresentation.tiebreak_winner || '',
@@ -253,7 +200,7 @@ export function makePresentationSnapshot(selectedPresentation) {
 
 export function buildScoresheetPatch(state) {
   const round_updates = [];
-  const currentRoundStates = (state.rounds || []).map((round, index) => buildRoundState(round, index, state));
+  const currentRoundStates = (state.rounds || []).map(buildRoundState);
 
   currentRoundStates.forEach(roundState => {
     const baseRound = state.serverRoundSnapshot?.[roundState.id] || {};

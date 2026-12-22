@@ -233,34 +233,12 @@ export function removePlayerFromRound(round, playerField) {
   return nextRound;
 }
 
-export function buildRoundScorePayload(round, scores, players) {
-  const payload = {};
-  const extraScores = {};
-  const mergedScores = getMergedRoundScoreMap(round);
-  const relevantPlayers = new Set([
-    ...FIXED_SCORE_FIELDS,
-    ...(players || []),
-    ...Object.keys(mergedScores),
-  ]);
-
-  relevantPlayers.forEach(playerField => {
-    const scoreMap = scores?.[playerField];
-    const scoreValue = scoreMap && Object.prototype.hasOwnProperty.call(scoreMap, round.title)
-      ? scoreMap[round.title]
-      : mergedScores[playerField];
-
-    if (FIXED_SCORE_FIELDS.includes(playerField)) {
-      payload[playerField] = scoreValue ?? null;
-      return;
-    }
-
-    if (scoreValue !== null && scoreValue !== undefined) {
-      extraScores[playerField] = scoreValue;
-    }
-  });
-
-  payload.extra_scores = extraScores;
-  return payload;
+export function setRoundCreator(round, slot, creator) {
+  const updated = { ...round, [slot]: creator };
+  return [updated.creator, updated.secondary_creator].reduce(
+    (row, name) => name ? removePlayerFromRound(row, name) : row,
+    updated,
+  );
 }
 
 export function extractPlayersFromRounds(rounds) {

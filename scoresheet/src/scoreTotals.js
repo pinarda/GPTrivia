@@ -1,5 +1,5 @@
 import {
-  getDisplayNameForPlayerField,
+  getMergedRoundScoreMap,
   getPlayerFieldForName,
   getRoundScoreValue,
 } from './playerScores';
@@ -12,271 +12,86 @@ function isNumericScore(value) {
   return typeof value === 'number' && !Number.isNaN(value);
 }
 
-function normalizeCreatorName(name) {
-  if (name === 'Dad') {
-    return 'Dan';
-  }
-  if (name === 'Mom') {
-    return 'Debi';
-  }
-  return name;
+export function playerMatchesAnyCreator(round, player) {
+  return Boolean(player) && [round?.creator, round?.secondary_creator]
+    .some(name => getPlayerFieldForName(name) === player);
 }
 
-function getScoreFieldForCreator(name) {
-  const normalizedName = normalizeCreatorName(name || '');
-  return getPlayerFieldForName(normalizedName);
+export function isMedianScoreAssigned(assignments, player, roundId) {
+  return Boolean(assignments?.[player]?.includes(roundId));
 }
 
-function getRoundCreatorNames(round) {
-  return [round?.creator, round?.secondary_creator]
-    .map(name => normalizeCreatorName(name || ''))
-    .filter(Boolean);
+export function getRoundMedian(round, assignments) {
+  const scores = Object.entries(getMergedRoundScoreMap(round))
+    .filter(([field, value]) => (
+      isNumericScore(value) &&
+      !playerMatchesAnyCreator(round, field) &&
+      !isMedianScoreAssigned(assignments, field, round.id)
+    ))
+    .map(([, value]) => value)
+    .sort((a, b) => a - b);
+  if (!scores.length) return null;
+
+  const middle = Math.floor(scores.length / 2);
+  return scores.length % 2 ? scores[middle] : (scores[middle - 1] + scores[middle]) / 2;
 }
 
-function getSelectedJokerRounds(selectedRoundSelection) {
-  if (Array.isArray(selectedRoundSelection)) {
-    return [...new Set(
-      selectedRoundSelection.filter(title => title && title !== 'Select')
-    )].slice(0, 2);
+export function getRoundScoreForDisplay(round, player, medianScores, assignments) {
+  const usesMedian = !playerMatchesAnyCreator(round, player) &&
+    isMedianScoreAssigned(assignments, player, round.id);
+  return roundToDisplay(usesMedian ? medianScores?.[round.id] ?? null : getRoundScoreValue(round, player));
+}
+
+export function getDisplayedJokerBonus(rounds, player, selectedIds, medianScores, assignments) {
+  const selected = rounds.filter(round => selectedIds?.includes(round.id));
+  const weight = selected.length > 1 ? 0.5 : 1;
+  let total = null;
+  for (const round of selected) {
+    const creatorMedian = playerMatchesAnyCreator(round, player) ? medianScores?.[round.id] : null;
+    const score = creatorMedian ?? getRoundScoreForDisplay(round, player, medianScores, assignments);
+    if (isNumericScore(score)) total = (total ?? 0) + score * weight;
   }
-
-  if (selectedRoundSelection && selectedRoundSelection !== 'Select') {
-    return [selectedRoundSelection];
-  }
-
-  return [];
+  return roundToDisplay(total);
 }
 
-function getJokerRoundWeight(selectedRoundTitles) {
-  return selectedRoundTitles.length > 1 ? 0.5 : 1;
-}
-
-function playerMatchesCreator(roundCreator, player) {
-  const playerName = getDisplayNameForPlayerField(player);
-  if (playerName === 'Dan') {
-    return roundCreator === 'Dad' || roundCreator === 'Dan';
-  }
-  if (playerName === 'Debi') {
-    return roundCreator === 'Mom' || roundCreator === 'Debi';
-  }
-  return roundCreator === playerName;
-}
-
-function playerMatchesAnyCreator(round, player) {
-  return getRoundCreatorNames(round).some(roundCreator => playerMatchesCreator(roundCreator, player));
-}
-
-export function getEffectiveRoundScore(scores, player, round) {
-  const scoreMap = scores?.[player];
-  if (scoreMap && Object.prototype.hasOwnProperty.call(scoreMap, round.title)) {
-    return scoreMap[round.title];
-  }
-  return getRoundScoreValue(round, player);
-}
-
-export function getDisplayedRoundScore(scores, player, round) {
-  return roundToDisplay(getEffectiveRoundScore(scores, player, round));
-}
-
-export function isMedianScoreAssigned(medianScoreAssignments, player, roundTitle) {
-  const assignedRounds = medianScoreAssignments?.[player];
-  if (Array.isArray(assignedRounds)) {
-    return assignedRounds.includes(roundTitle);
-  }
-  return assignedRounds === roundTitle;
-}
-
-export function getRoundScoreForDisplay(rounds, scores, player, round, medianScores, medianScoreAssignments) {
-  const usesMedian = (
-    !playerMatchesAnyCreator(round, player) &&
-    isMedianScoreAssigned(medianScoreAssignments, player, round.title)
-  );
-  if (usesMedian) {
-    const roundIndex = (rounds || []).indexOf(round);
-    const medianScore = medianScores?.[roundIndex];
-    return isNumericScore(medianScore) ? roundToDisplay(medianScore) : null;
-  }
-
-  return getDisplayedRoundScore(scores, player, round);
-}
-
-function getSelectedCreatorRoundMedian(rounds, player, selectedRoundTitle, medianScores) {
-  if (!selectedRoundTitle || selectedRoundTitle === 'Select') {
-    return null;
-  }
-
-  const selectedRoundIndex = (rounds || []).findIndex(round => {
-    return round.title === selectedRoundTitle && playerMatchesAnyCreator(round, player);
-  });
-  if (selectedRoundIndex === -1) {
-    return null;
-  }
-
-  const medianScore = medianScores?.[selectedRoundIndex];
-  return isNumericScore(medianScore) ? medianScore : null;
-}
-
-export function getDisplayedJokerBonus(
-  rounds,
-  scores,
-  player,
-  selectedRoundSelection,
-  medianScores,
-  medianScoreAssignments,
-) {
-  const selectedRoundTitles = getSelectedJokerRounds(selectedRoundSelection);
-  if (!selectedRoundTitles.length) {
-    return null;
-  }
-
-  const roundWeight = getJokerRoundWeight(selectedRoundTitles);
-  let total = 0;
-  let hasValue = false;
-
-  selectedRoundTitles.forEach(selectedRoundTitle => {
-    const selectedCreatorMedian = getSelectedCreatorRoundMedian(rounds, player, selectedRoundTitle, medianScores);
-    if (isNumericScore(selectedCreatorMedian)) {
-      total += selectedCreatorMedian * roundWeight;
-      hasValue = true;
-      return;
+export function getDisplayedCreatorBonus(rounds, player, medianScores) {
+  let total = null;
+  for (const round of rounds) {
+    const median = medianScores?.[round.id];
+    if (playerMatchesAnyCreator(round, player) && isNumericScore(median)) {
+      total = (total ?? 0) + median;
     }
-
-    const selectedRound = (rounds || []).find(round => round.title === selectedRoundTitle);
-    if (!selectedRound) {
-      return;
-    }
-
-    const score = getRoundScoreForDisplay(
-      rounds,
-      scores,
-      player,
-      selectedRound,
-      medianScores,
-      medianScoreAssignments,
-    );
-    if (isNumericScore(score)) {
-      total += score * roundWeight;
-      hasValue = true;
-    }
-  });
-
-  return hasValue ? roundToDisplay(total) : null;
+  }
+  return roundToDisplay(total);
 }
 
-function getCreatorBonusState(rounds, player, selectedRoundTitle, medianScores) {
-  let total = 0;
-  let hasValue = false;
-
-  (rounds || [])
-    .filter(round => playerMatchesAnyCreator(round, player))
-    .forEach(round => {
-      const medianScore = medianScores?.[rounds.indexOf(round)];
-      if (isNumericScore(medianScore)) {
-        total += medianScore;
-        hasValue = true;
-      }
-    });
-
-  return { total, hasValue };
+export function getDisplayedFinalTotal(rounds, player, selectedIds, medianScores, assignments) {
+  const values = [
+    ...rounds.map(round => getRoundScoreForDisplay(round, player, medianScores, assignments)),
+    getDisplayedCreatorBonus(rounds, player, medianScores),
+    getDisplayedJokerBonus(rounds, player, selectedIds, medianScores, assignments),
+  ].filter(isNumericScore);
+  return values.length ? roundToDisplay(values.reduce((sum, value) => sum + value, 0)) : null;
 }
 
-export function getDisplayedCreatorBonus(rounds, player, selectedRoundTitle, medianScores) {
-  const { total, hasValue } = getCreatorBonusState(rounds, player, selectedRoundTitle, medianScores);
-  return hasValue ? roundToDisplay(total) : null;
+export function getSortableFinalTotal(...args) {
+  return getDisplayedFinalTotal(...args) ?? 0;
 }
 
-function getDisplayedRoundTotalState(rounds, scores, player, medianScores, medianScoreAssignments) {
-  let total = 0;
-  let hasValue = false;
-
-  (rounds || []).forEach(round => {
-    const score = getRoundScoreForDisplay(
-      rounds,
-      scores,
-      player,
-      round,
-      medianScores,
-      medianScoreAssignments,
-    );
-    if (isNumericScore(score)) {
-      total += score;
-      hasValue = true;
-    }
-  });
-
-  return { total, hasValue };
-}
-
-export function getSortableFinalTotal(
-  rounds,
-  scores,
-  player,
-  selectedRoundTitle,
-  medianScores,
-  medianScoreAssignments,
-) {
-  const displayedRoundTotal = (rounds || []).reduce((sum, round) => {
-    const score = getRoundScoreForDisplay(
-      rounds,
-      scores,
-      player,
-      round,
-      medianScores,
-      medianScoreAssignments,
-    );
-    return sum + (isNumericScore(score) ? score : 0);
-  }, 0);
-
-  const creatorBonus = getDisplayedCreatorBonus(rounds, player, selectedRoundTitle, medianScores);
-  const jokerBonus = getDisplayedJokerBonus(
-    rounds,
-    scores,
-    player,
-    selectedRoundTitle,
-    medianScores,
-    medianScoreAssignments,
-  );
-
-  return roundToDisplay(
-    displayedRoundTotal +
-    (isNumericScore(creatorBonus) ? creatorBonus : 0) +
-    (isNumericScore(jokerBonus) ? jokerBonus : 0)
-  ) || 0;
-}
-
-export function getHighestScoringRoundTitles(
-  rounds,
-  scores,
-  player,
-  medianScores,
-  medianScoreAssignments,
-) {
+export function getHighestScoringRoundIds(rounds, player, medianScores, assignments) {
   let highestScore = null;
-  let highestTitles = [];
-
-  (rounds || []).forEach(round => {
-    const score = getRoundScoreForDisplay(
-      rounds,
-      scores,
-      player,
-      round,
-      medianScores,
-      medianScoreAssignments,
-    );
-    if (!isNumericScore(score)) {
-      return;
-    }
+  let highestIds = [];
+  for (const round of rounds) {
+    const score = getRoundScoreForDisplay(round, player, medianScores, assignments);
+    if (!isNumericScore(score)) continue;
     if (highestScore === null || score > highestScore) {
       highestScore = score;
-      highestTitles = [round.title];
-      return;
+      highestIds = [round.id];
+    } else if (score === highestScore) {
+      highestIds.push(round.id);
     }
-    if (score === highestScore) {
-      highestTitles.push(round.title);
-    }
-  });
-
-  return highestTitles;
+  }
+  return highestIds;
 }
 
 export function comparePlayersForDisplay({
@@ -284,7 +99,6 @@ export function comparePlayersForDisplay({
   playerB,
   players,
   rounds,
-  scores,
   selectedRounds,
   medianScores,
   medianScoreAssignments,
@@ -293,7 +107,6 @@ export function comparePlayersForDisplay({
 }) {
   const totalScoreA = getSortableFinalTotal(
     rounds,
-    scores,
     playerA,
     selectedRounds?.[playerA],
     medianScores,
@@ -301,7 +114,6 @@ export function comparePlayersForDisplay({
   );
   const totalScoreB = getSortableFinalTotal(
     rounds,
-    scores,
     playerB,
     selectedRounds?.[playerB],
     medianScores,
@@ -331,61 +143,4 @@ export function comparePlayersForDisplay({
   }
 
   return String(playerA || '').localeCompare(String(playerB || ''));
-}
-
-export function getDisplayedFinalTotal(
-  rounds,
-  scores,
-  player,
-  selectedRoundTitle,
-  medianScores,
-  medianScoreAssignments,
-) {
-  const roundTotalState = getDisplayedRoundTotalState(
-    rounds,
-    scores,
-    player,
-    medianScores,
-    medianScoreAssignments,
-  );
-  const creatorBonusState = getCreatorBonusState(rounds, player, selectedRoundTitle, medianScores);
-  const jokerBonus = getDisplayedJokerBonus(
-    rounds,
-    scores,
-    player,
-    selectedRoundTitle,
-    medianScores,
-    medianScoreAssignments,
-  );
-
-  if (!roundTotalState.hasValue && !creatorBonusState.hasValue && !isNumericScore(jokerBonus)) {
-    return null;
-  }
-
-  return roundToDisplay(
-    roundTotalState.total +
-    creatorBonusState.total +
-    (isNumericScore(jokerBonus) ? jokerBonus : 0)
-  );
-}
-
-export function clearCreatorScoreForRound(scores, players, roundTitle, newCreatorName) {
-  const creatorNames = Array.isArray(newCreatorName) ? newCreatorName : [newCreatorName];
-  const creatorFields = [...new Set(
-    creatorNames
-      .map(name => getScoreFieldForCreator(name))
-      .filter(scoreField => scoreField && (players || []).includes(scoreField))
-  )];
-
-  if (!creatorFields.length) {
-    return scores;
-  }
-
-  return creatorFields.reduce((nextScores, scoreField) => ({
-    ...nextScores,
-    [scoreField]: {
-      ...(nextScores?.[scoreField] || {}),
-      [roundTitle]: null,
-    },
-  }), scores);
 }
